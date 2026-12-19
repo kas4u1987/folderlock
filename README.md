@@ -20,6 +20,22 @@ The password does not encrypt anything — it gates FolderLock's own commands
 - No runtime dependencies. Build from source: .NET 10 SDK.
   Use the published single-file exe: nothing needed.
 
+## Install
+
+It's a single self-contained exe — no installer, no .NET runtime needed on the
+target machine:
+
+1. Copy `folderlock.exe` from the publish folder (or from a GitHub release) to
+   a permanent location, e.g. `%LOCALAPPDATA%\Programs\folderlock\`.
+2. Add that folder to your user PATH (Settings → "Edit the environment
+   variables"), or drop the exe into a folder that is already on your PATH.
+3. Open a **new** terminal (already-open ones won't see the PATH change) and
+   run `folderlock --version`.
+
+To uninstall: delete the folder and remove the PATH entry. The index at
+`%APPDATA%\FolderLock` can be deleted separately — it only tracks protected
+items; it never touches their contents.
+
 ## Building
 
 ```
