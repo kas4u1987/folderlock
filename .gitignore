@@ -1,0 +1,16 @@
+# Build artifacts
+bin/
+obj/
+
+# Test results
+TestResults/
+
+# User-specific / IDE
+*.user
+*.suo
+.vs/
+.idea/
+
+# OS
+Thumbs.db
+desktop.ini
