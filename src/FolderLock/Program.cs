@@ -207,10 +207,12 @@ USAGE
   folderlock <command> [paths...] [options]
 
 HIDING (no password needed)
-  hide <path...> [--recursive]        Set Hidden+System attributes. Invisible in Explorer even
-                                      with 'Show hidden files' on (only 'Show protected
-                                      operating system files' reveals them).
-  unhide <path...> [--recursive]      Clear Hidden+System attributes.
+  hide <path...> [--recursive]        Set Hidden+System attributes and record the item in the
+                                      index so 'list' shows it. Invisible in Explorer even with
+                                      'Show hidden files' on (only 'Show protected operating
+                                      system files' reveals them).
+  unhide <path...> [--recursive]      Clear Hidden+System attributes. A hidden-only item is
+                                      forgotten by the index once it is visible again.
 
 LOCKING (password-gated)
   lock <path> [options]               Lock an item: deny read access to it and everything inside
@@ -230,7 +232,7 @@ LOCKING (password-gated)
       --force                         Unlock without checking the password.
 
 MANAGEMENT
-  list [--json]                       List protected items.
+  list [--json]                       List items FolderLock tracks (locked and hidden).
   status <path> [--json]              Show index + live state of one item.
   passwd <path> [options]             Set or change the password.
       --password <pw>                 The new password.

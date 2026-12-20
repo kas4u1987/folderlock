@@ -15,6 +15,14 @@ public sealed class VaultEntry
 
     public bool Locked { get; set; }
 
+    /// <summary>
+    /// True when FolderLock's <c>hide</c> has marked this item hidden (Hidden+System
+    /// attributes) while it is not locked. Set by <c>hide</c>, cleared by <c>unhide</c>;
+    /// <c>unlock</c> re-derives it from the restored attribute mask so it never goes
+    /// stale. Locking itself does not set this — a locked item is reported as LOCKED.
+    /// </summary>
+    public bool Hidden { get; set; }
+
     /// <summary>Null until a password has been set for this item.</summary>
     public PasswordSpec? Password { get; set; }
 

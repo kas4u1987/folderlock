@@ -179,6 +179,10 @@ public sealed class FolderLockEngine
             {
                 _host.Warn($"could not restore attributes: {ex.Message}");
             }
+
+            // Re-derive the hidden flag from the restored (pre-lock) attribute mask so
+            // a 'hide' issued while locked does not leave the item reported as hidden.
+            entry.Hidden = (Attributes.ParseMask(entry.OriginalAttributes) & FileAttributes.Hidden) != 0;
         }
 
         entry.Locked = false;
@@ -198,7 +202,7 @@ public sealed class FolderLockEngine
     private bool SetFlags(string[] pathInputs, bool add, bool recursive)
     {
         bool allOk = true;
-        int totalTouched = 0;
+        bool indexChanged = false;
 
         foreach (var input in pathInputs)
         {
@@ -227,7 +231,6 @@ public sealed class FolderLockEngine
             try
             {
                 int touched = Attributes.ApplyRecursive(api, add, recursive);
-                totalTouched += touched;
                 string descendants = recursive && touched > 1 ? $" (+{touched - 1} descendant item(s))" : "";
                 _host.Info($"{(add ? "Hid" : "Unhid")} {normalized}{descendants}");
             }
@@ -238,10 +241,40 @@ public sealed class FolderLockEngine
                 continue;
             }
 
+            // Record the item so 'list' can show it and 'unhide' can find it again.
+            // Only the top-level path is tracked (even with --recursive): the entry
+            // represents the user's intent, and descendants are covered by it.
             var entry = _index.Find(normalized);
-            if (entry is { Locked: true })
+            if (add)
+            {
+                entry ??= new VaultEntry { Path = normalized };
+                entry.ItemType = state == Paths.ItemState.Directory ? "Directory" : "File";
+                entry.Hidden = true;
+                _index.Upsert(entry);
+                indexChanged = true;
+            }
+            else if (entry is not null)
+            {
+                entry.Hidden = false;
+                if (!entry.Locked && entry.Password is null)
+                {
+                    // Purely hidden and visible again — nothing left worth tracking.
+                    _index.Remove(normalized);
+                }
+                else
+                {
+                    _index.Upsert(entry);
+                }
+                indexChanged = true;
+            }
+
+            var tracked = _index.Find(normalized);
+            if (tracked is { Locked: true })
                 _host.Info($"note: '{normalized}' is locked — 'unlock' will restore its original attributes.");
         }
+
+        if (indexChanged)
+            _index.Save();
 
         return allOk;
     }
@@ -268,19 +301,26 @@ public sealed class FolderLockEngine
 
         if (entries.Count == 0)
         {
-            _host.Info("No protected items. Use 'folderlock lock <path>' to protect one.");
+            _host.Info("No items tracked. Use 'folderlock lock <path>' or 'folderlock hide <path>'.");
             return;
         }
 
         foreach (var entry in entries)
         {
-            var status = entry.Locked ? "LOCKED  " : "unlocked";
-            var password = entry.Password is not null ? "password set" : "no password";
-            var deniedFor = AclGuard.DescribeSid(entry.DeniedSid);
-            var line = $"[{status}] {entry.Path}  ({password}, denied for {deniedFor}";
+            string status = entry.Locked ? "LOCKED" : entry.Hidden ? "HIDDEN" : "unlocked";
+            var details = new List<string>();
+            if (entry.Password is not null)
+                details.Add("password set");
+            else if (entry.Locked)
+                details.Add("no password");
+            if (!string.IsNullOrEmpty(entry.DeniedSid))
+                details.Add("denied for " + AclGuard.DescribeSid(entry.DeniedSid));
             if (entry.Locked && entry.LockedAt.HasValue)
-                line += $", locked {entry.LockedAt:yyyy-MM-dd HH:mm}";
-            line += ")";
+                details.Add("locked " + entry.LockedAt.Value.ToString("yyyy-MM-dd HH:mm"));
+
+            var line = $"[{status,-8}] {entry.Path}";
+            if (details.Count > 0)
+                line += "  (" + string.Join(", ", details) + ")";
 
             var state = Paths.Probe(Paths.ToApiPath(entry.Path));
             if (state == Paths.ItemState.Missing)
@@ -345,10 +385,13 @@ public sealed class FolderLockEngine
                     ? (rp.State == Paths.ItemState.Directory ? "Directory" : "File")
                     : null,
                 ["locked"] = entry?.Locked,
+                ["hidden"] = entry?.Hidden,
                 ["denyAcePresent"] = denyPresent,
                 ["attributes"] = attributes,
                 ["passwordSet"] = entry?.Password is not null,
-                ["deniedFor"] = entry is not null ? AclGuard.DescribeSid(entry.DeniedSid) : null,
+                ["deniedFor"] = entry is not null && !string.IsNullOrEmpty(entry.DeniedSid)
+                    ? AclGuard.DescribeSid(entry.DeniedSid)
+                    : null,
                 ["lockedAt"] = entry?.LockedAt,
                 ["notes"] = notes,
             };
@@ -364,8 +407,10 @@ public sealed class FolderLockEngine
         if (entry is not null)
         {
             _host.Info($"Locked:      {(entry.Locked ? "yes" : "no")}");
+            _host.Info($"Hidden:      {(entry.Hidden ? "yes" : "no")}");
             _host.Info($"Password:    {(entry.Password is not null ? "set (" + entry.Password.Algorithm + ", " + entry.Password.Iterations.ToString("N0") + " iterations)" : "not set")}");
-            _host.Info($"Denied for:  {AclGuard.DescribeSid(entry.DeniedSid)}");
+            if (!string.IsNullOrEmpty(entry.DeniedSid))
+                _host.Info($"Denied for:  {AclGuard.DescribeSid(entry.DeniedSid)}");
             if (entry.LockedAt.HasValue)
                 _host.Info($"Locked at:   {entry.LockedAt:yyyy-MM-dd HH:mm:ss} UTC");
         }
@@ -383,9 +428,10 @@ public sealed class FolderLockEngine
         ["path"] = entry.Path,
         ["itemType"] = entry.ItemType,
         ["locked"] = entry.Locked,
+        ["hidden"] = entry.Hidden,
         ["passwordSet"] = entry.Password is not null,
         ["deniedSid"] = entry.DeniedSid,
-        ["deniedFor"] = AclGuard.DescribeSid(entry.DeniedSid),
+        ["deniedFor"] = string.IsNullOrEmpty(entry.DeniedSid) ? null : AclGuard.DescribeSid(entry.DeniedSid),
         ["lockedAt"] = entry.LockedAt,
         ["updatedAt"] = entry.UpdatedAt,
         ["originalAttributes"] = entry.OriginalAttributes,

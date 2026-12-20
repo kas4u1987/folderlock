@@ -33,8 +33,8 @@ target machine:
    run `folderlock --version`.
 
 To uninstall: delete the folder and remove the PATH entry. The index at
-`%APPDATA%\FolderLock` can be deleted separately — it only tracks protected
-items; it never touches their contents.
+`%APPDATA%\FolderLock` can be deleted separately — it only tracks items
+FolderLock knows about; it never touches their contents.
 
 ## Building
 
@@ -61,8 +61,8 @@ folderlock <command> [paths...] [options]
 
 | Command | Effect |
 | --- | --- |
-| `hide <path...> [--recursive]` | Set Hidden+System attributes. |
-| `unhide <path...> [--recursive]` | Clear them again. |
+| `hide <path...> [--recursive]` | Set Hidden+System attributes and record the item in the index so `list` can show it. |
+| `unhide <path...> [--recursive]` | Clear them again. A hidden-only item is forgotten by the index once it is visible again. |
 
 ### Locking (password-gated)
 
@@ -83,7 +83,7 @@ the password).
 
 | Command | Effect |
 | --- | --- |
-| `list [--json]` | List protected items from the index. |
+| `list [--json]` | List items FolderLock tracks (locked and hidden). |
 | `status <path> [--json]` | Index + live state of one item (deny ACE present? attributes?). |
 | `passwd <path>` | Set or change the password (`--old-password`, `--force`). |
 | `recover <path>` | Restore access **without** a working password or index entry. |
@@ -140,12 +140,13 @@ sweeps the tree and cleans those descriptors (reparse points are not followed).
 `--fast` skips the sweep; a later `recover` cleans up leftovers.
 
 **The index.** `%APPDATA%\FolderLock\index.json` (override with the
-`FOLDERLOCK_INDEX` environment variable) records each protected item: path,
-type, lock state, denied SID, original attributes, and a PBKDF2 password
-verifier (HMAC-SHA256, 600 000 iterations, 16-byte salt, 32-byte key — OWASP
-2023 guidance). The password itself is never stored. Writes are atomic; a
-corrupt index is moved aside as `index.json.corrupt-<timestamp>` and a fresh
-one starts.
+`FOLDERLOCK_INDEX` environment variable) records each item FolderLock knows
+about: path, type, lock state, hidden state, denied SID, original attributes,
+and a PBKDF2 password verifier (HMAC-SHA256, 600 000 iterations, 16-byte salt,
+32-byte key — OWASP 2023 guidance). `hide` records an item there too, so
+`list` shows hidden items and `unhide` can find them again. The password
+itself is never stored. Writes are atomic; a corrupt index is moved aside as
+`index.json.corrupt-<timestamp>` and a fresh one starts.
 
 ## Security model
 
@@ -193,10 +194,10 @@ descendants. Attributes are left as-is (use `unhide` afterwards).
 dotnet test
 ```
 
-71 xUnit tests cover the password hasher, index persistence/corruption
+76 xUnit tests cover the password hasher, index persistence/corruption
 recovery, ACL apply/remove/propagation/protected-child sweep/reparse points,
-the CLI parser, and end-to-end engine flows (lock/unlock/hide/recover/remove,
-wrong passwords, moved items, `--everyone`, file locking).
+the CLI parser, and end-to-end engine flows (lock/unlock/hide/unhide tracking,
+recover/remove, wrong passwords, moved items, `--everyone`, file locking).
 
 ## Smoke test
 

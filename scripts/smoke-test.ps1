@@ -188,17 +188,40 @@ Check "hide sets attributes" {
     $null = Invoke-Fl @("hide", $vault)
     (Test-AttrHas $vault ([System.IO.FileAttributes]::Hidden))
 }
+Check "hide records the item in the index" {
+    $r = Invoke-Fl @("list")
+    ($r.ExitCode -eq 0) -and ($r.Output -match "HIDDEN") -and ($r.Output -match [regex]::Escape($vault))
+}
+Check "status reports hidden" {
+    (Invoke-Fl @("status", $vault)).Output -match "Hidden:\s+yes"
+}
 Check "hide --recursive touches descendants" {
     $null = Invoke-Fl @("hide", $vault2, "--recursive")
     (Test-AttrHas (Join-Path $vault2 "a.txt") ([System.IO.FileAttributes]::System))
+}
+Check "recursive hide records only the top-level path" {
+    $r = Invoke-Fl @("list", "--json")
+    $json = $r.Output | ConvertFrom-Json
+    $paths = @($json.entries | ForEach-Object { $_.path })
+    $hasTop = $paths -contains $vault2
+    $hasChild = @($paths | Where-Object { $_ -match [regex]::Escape((Join-Path $vault2 "a.txt")) }).Count -gt 0
+    ($hasTop -and -not $hasChild)
 }
 Check "unhide --recursive clears" {
     $null = Invoke-Fl @("unhide", $vault2, "--recursive")
     (-not (Test-AttrHas (Join-Path $vault2 "a.txt") ([System.IO.FileAttributes]::Hidden)))
 }
+Check "unhide drops the hidden-only entry" {
+    $r = Invoke-Fl @("list")
+    -not ($r.Output -match [regex]::Escape($vault2))
+}
 Check "unhide restores vault" {
     $null = Invoke-Fl @("unhide", $vault)
     (-not (Test-AttrHas $vault ([System.IO.FileAttributes]::System)))
+}
+Check "unhide keeps the entry that still has a password" {
+    $r = Invoke-Fl @("list")
+    ($r.ExitCode -eq 0) -and ($r.Output -match [regex]::Escape($vault))
 }
 
 # -------------------------------------------------------------------- passwd

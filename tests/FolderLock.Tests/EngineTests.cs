@@ -449,6 +449,112 @@ public class EngineTests
         Assert.True((attrs & FileAttributes.Hidden) != 0);
     }
 
+    [Fact]
+    public void Hide_RecordsEntry_ListShowsHidden()
+    {
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault", "a.txt");
+        var host = new FakeHost();
+        var engine = ws.NewEngine(host);
+
+        Assert.True(engine.Hide(new[] { vault }, recursive: false));
+
+        var entry = engine.Index.Find(ws.PathIn("vault"));
+        Assert.NotNull(entry);
+        Assert.True(entry!.Hidden);
+        Assert.False(entry.Locked);
+        Assert.Null(entry.Password);
+
+        // list (text) shows the HIDDEN status.
+        host.Infos.Clear();
+        engine.List(json: false);
+        Assert.Contains("HIDDEN", host.AllInfo);
+
+        // list --json reports hidden=true, locked=false.
+        host.Infos.Clear();
+        engine.List(json: true);
+        using var doc = JsonDocument.Parse(host.Infos[^1]);
+        var arr = doc.RootElement.GetProperty("entries").EnumerateArray().ToList();
+        Assert.Single(arr);
+        Assert.True(arr[0].GetProperty("hidden").GetBoolean());
+        Assert.False(arr[0].GetProperty("locked").GetBoolean());
+    }
+
+    [Fact]
+    public void Unhide_HiddenOnly_DropsEntry()
+    {
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault");
+        var engine = ws.NewEngine(new FakeHost());
+
+        engine.Hide(new[] { vault }, recursive: false);
+        Assert.NotNull(engine.Index.Find(ws.PathIn("vault")));
+
+        engine.Unhide(new[] { vault }, recursive: false);
+        Assert.Null(engine.Index.Find(ws.PathIn("vault")));
+    }
+
+    [Fact]
+    public void Unhide_KeepsEntryThatStillHasAPassword()
+    {
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault");
+        var engine = ws.NewEngine(new FakeHost());
+
+        engine.Lock(vault, Pw("pw"), everyone: false, force: false);
+        engine.Unlock(vault, Pw("pw"), force: false, fast: false); // unlocked, password kept
+        engine.Hide(new[] { vault }, recursive: false);
+        engine.Unhide(new[] { vault }, recursive: false);
+
+        var entry = engine.Index.Find(ws.PathIn("vault"));
+        Assert.NotNull(entry);           // kept: it still has a password
+        Assert.NotNull(entry!.Password);
+        Assert.False(entry.Hidden);
+        Assert.False(entry.Locked);
+    }
+
+    [Fact]
+    public void HideOnLockedItem_UnlockReDerivesHiddenFromRestoredAttributes()
+    {
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault");
+        var engine = ws.NewEngine(new FakeHost());
+
+        // Visible item: lock, then hide (redundant while locked), then unlock.
+        engine.Lock(vault, Pw("pw"), everyone: false, force: false);
+        engine.Hide(new[] { vault }, recursive: false);   // sets Hidden=true while locked
+        engine.Unlock(vault, Pw("pw"), force: false, fast: false);
+
+        var entry = engine.Index.Find(ws.PathIn("vault"));
+        Assert.NotNull(entry);
+        Assert.False(entry!.Locked);
+        // unlock restored the pre-lock (visible) mask, so Hidden must be false again.
+        Assert.False(entry.Hidden);
+        Assert.False((File.GetAttributes(vault) & FileAttributes.Hidden) != 0);
+    }
+
+    [Fact]
+    public void Status_ReportsHidden()
+    {
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault");
+        var host = new FakeHost();
+        var engine = ws.NewEngine(host);
+
+        engine.Hide(new[] { vault }, recursive: false);
+
+        engine.Status(vault, json: true);
+        using var doc = JsonDocument.Parse(host.Infos[^1]);
+        var root = doc.RootElement;
+        Assert.True(root.GetProperty("managed").GetBoolean());
+        Assert.True(root.GetProperty("hidden").GetBoolean());
+        Assert.False(root.GetProperty("locked").GetBoolean());
+
+        host.Infos.Clear();
+        engine.Status(vault, json: false);
+        Assert.Contains(host.Infos, l => l.Contains("Hidden:") && l.Contains("yes"));
+    }
+
     // ---------------------------------------------------------------- passwd
 
     [Fact]
@@ -662,6 +768,6 @@ public class EngineTests
         var host = new FakeHost();
         var engine = ws.NewEngine(host);
         engine.List(json: false);
-        Assert.Contains("No protected items", host.AllInfo);
+        Assert.Contains("No items tracked", host.AllInfo);
     }
 }
