@@ -61,6 +61,15 @@ New-Item -ItemType Directory -Path $vault2 | Out-Null
 Set-Content -Path (Join-Path $vault2 "a.txt") -Value "vault2" -NoNewline
 Set-Content -Path $loose -Value "loose file" -NoNewline
 
+# A real PNG for the thumbnail checks.
+Add-Type -AssemblyName System.Drawing
+$pngBmp = [System.Drawing.Bitmap]::new(640, 480)
+$pngGfx = [System.Drawing.Graphics]::FromImage($pngBmp)
+$pngGfx.Clear([System.Drawing.Color]::SteelBlue)
+$pngGfx.Dispose()
+$pngBmp.Save((Join-Path $vault "pic.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+$pngBmp.Dispose()
+
 # ------------------------------------------------------------------- harness
 $script:Pass = 0
 $script:Fail = 0
@@ -184,7 +193,7 @@ Check "lock with wrong password rejected (password kept after unlock)" {
 Check "content readable after unlock" { (Read-Text (Join-Path $vault "secret.txt")) -eq "top secret" }
 Check "nested content readable"       { (Read-Text (Join-Path $vault "sub\inner.txt")) -eq "inner" }
 Check "enumeration restored" {
-    ([System.IO.Directory]::GetFileSystemEntries($vault)).Count -eq 2
+    ([System.IO.Directory]::GetFileSystemEntries($vault)).Count -eq 3   # secret.txt, sub, pic.png
 }
 Check "Hidden+System cleared" {
     (-not (Test-AttrHas $vault ([System.IO.FileAttributes]::Hidden))) -and
@@ -363,6 +372,14 @@ Check "login opens browse and serves the file" {
 Check "range request returns 206" {
     $file = Invoke-WebRequest "http://localhost:$servePort/browse/$serveId/secret.txt" -WebSession $flsess -Headers @{Range="bytes=0-3"} -UseBasicParsing -TimeoutSec 5
     ($file.StatusCode -eq 206) -and ($file.Content -eq "top ")
+}
+Check "thumbnail endpoint serves a JPEG" {
+    $t = Invoke-WebRequest "http://localhost:$servePort/browse/$serveId/pic.png?thumb=1" -WebSession $flsess -UseBasicParsing -TimeoutSec 20
+    ($t.StatusCode -eq 200) -and ($t.Headers["Content-Type"] -match "image/jpeg")
+}
+Check "browse page shows thumbnails" {
+    $b = Invoke-WebRequest "http://localhost:$servePort/browse/$serveId/" -WebSession $flsess -UseBasicParsing -TimeoutSec 5
+    $b.Content -match 'class="thumb"'
 }
 Check "deny stripped while session open (strip mode)" {
     $log = Read-SharedText $serveOut

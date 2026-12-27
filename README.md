@@ -112,6 +112,11 @@ on log out, the "Re-lock now" button, session expiry or server shutdown
   and PDFs render in the browser; anything else downloads (`?dl=1` forces
   download). The login form has a **show/hide** toggle next to the password
   field.
+- **Thumbnails** in directory listings: images are scaled to a 320px JPEG
+  with GDI+ and cached under `%LOCALAPPDATA%\FolderLock\thumbs` (`?thumb=1`
+  on any file URL); videos use the first frame via `ffmpeg` when one is found
+  (PATH, then ComfyUI's imageio-ffmpeg bundle) and otherwise fall back to a
+  browser-rendered `<video preload="metadata">` poster.
 - **Master password** (`folderlock master set`): one password that opens every
   item in the browser, in addition to each item's own password. Logging in
   with it creates a *master session* — the landing page then opens all items
@@ -237,13 +242,14 @@ descendants. Attributes are left as-is (use `unhide` afterwards).
 dotnet test
 ```
 
-100 xUnit tests cover the password hasher, masked-prompt key capture (shift/capslock
+104 xUnit tests cover the password hasher, masked-prompt key capture (shift/capslock
 characters), index persistence/corruption
 recovery, ACL apply/remove/propagation/protected-child sweep/reparse points,
-the CLI parser, the serve web server (auth gate, master password, directory
-browsing, file serving with Range, path-traversal blocking, ACE strip/re-lock
-lifecycle), and end-to-end engine flows (lock/unlock/hide/unhide tracking,
-recover/remove, wrong passwords, moved items, `--everyone`, file locking).
+the CLI parser, the serve web server (auth gate, master password, thumbnails,
+directory browsing, file serving with Range, path-traversal blocking, ACE
+strip/re-lock lifecycle), and end-to-end engine flows (lock/unlock/hide/unhide
+tracking, recover/remove, wrong passwords, moved items, `--everyone`, file
+locking).
 
 ## Smoke test
 

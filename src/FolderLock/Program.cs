@@ -324,6 +324,8 @@ SERVING (browse/play locked items from a browser)
                                          never move, so items stay locked on disk while served.
                                          Falls back to stripping the ACEs per session if the
                                          process lacks SeBackupPrivilege (they return on log out).
+                                         Listings show thumbnails: images via GDI+ (cached on
+                                         disk), video first frames via ffmpeg when available.
       --port <n>                       Port to listen on (default 8899).
       --bind <prefix>                  Bind prefix: + (all interfaces, default), localhost, or an IP.
       --session-hours <n>              Session lifetime in hours (default 24).

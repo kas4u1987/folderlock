@@ -463,6 +463,23 @@ public sealed class ServeService
         bool head = request.HttpMethod == "HEAD";
         bool download = request.QueryString["dl"] == "1";
 
+        // ?thumb=1: a cached JPEG derived from the original (see Thumbs).
+        // Falls through to the original when generation is not possible.
+        if (request.QueryString["thumb"] == "1")
+        {
+            byte[]? thumb = Thumbs.TryGetThumbnail(targetUserForm);
+            if (thumb is not null)
+            {
+                response.StatusCode = 200;
+                response.ContentType = "image/jpeg";
+                response.ContentLength64 = thumb.Length;
+                if (!head)
+                    response.OutputStream.Write(thumb);
+                response.Close();
+                return;
+            }
+        }
+
         string extension = Path.GetExtension(targetUserForm).ToLowerInvariant();
         string contentType = ContentTypeFor(extension);
 
@@ -719,14 +736,25 @@ public sealed class ServeService
         {
             string itemRel = rel.Length == 0 ? item.Name : rel + "\\" + item.Name;
             string href = $"/browse/{entry.Id}/{Uri.EscapeDataString(itemRel)}";
-            string icon = item.IsDirectory ? "&#128193;" : "&#128196;";
             string size = item.IsDirectory ? "" : FormatSize(item.Size);
             string nameHtml = item.IsDirectory
                 ? $"<a href=\"{href}/\">{WebUtility.HtmlEncode(item.Name)}</a>"
                 : $"<a href=\"{href}\">{WebUtility.HtmlEncode(item.Name)}</a> <a class=\"muted\" href=\"{href}?dl=1\" title=\"download\">&#8681;</a>";
 
+            // First column: a thumbnail for media, a glyph for everything else.
+            // Videos without ffmpeg fall back to a browser-rendered poster.
+            string thumb;
+            if (!item.IsDirectory && (Thumbs.IsImage(item.Name) ||
+                (Thumbs.IsVideo(item.Name) && Thumbs.VideoAvailable)))
+                thumb = $"<img class=\"thumb\" loading=\"lazy\" src=\"{href}?thumb=1\" alt=\"\">";
+            else if (!item.IsDirectory && Thumbs.IsVideo(item.Name))
+                thumb = $"<video class=\"thumb\" preload=\"metadata\" muted src=\"{href}\"></video>";
+            else
+                thumb = $"<span class=\"icon\">{(item.IsDirectory ? "&#128193;" : "&#128196;")}</span>";
+
             rows.Append("<tr>")
-                .Append($"<td>{icon} {nameHtml}</td>")
+                .Append($"<td class=\"thumbcell\">{thumb}</td>")
+                .Append($"<td>{nameHtml}</td>")
                 .Append($"<td class=\"num muted\">{size}</td>")
                 .Append($"<td class=\"num muted\">{item.LastWriteUtc:yyyy-MM-dd HH:mm}</td>")
                 .Append("</tr>");
@@ -770,6 +798,9 @@ input[type=password], input[type=text] {{ background:#0c0f13; border:1px solid #
 .pwfield {{ display:flex; gap:8px; margin:12px 0; }}
 .pwfield input {{ flex:1; width:auto; min-width:0; }}
 .master {{ color:#8fb8ff; }}
+.thumbcell {{ width:112px; }}
+.thumb {{ width:96px; height:72px; object-fit:cover; border-radius:6px; background:#0c0f13; display:block; }}
+.icon {{ font-size:22px; }}
 .card {{ background:#161b21; border:1px solid #232a33; border-radius:10px; padding:24px; max-width:420px; margin:48px auto; }}
 .error {{ color:#ff8f8f; }}
 nav {{ margin:8px 0 16px; }}

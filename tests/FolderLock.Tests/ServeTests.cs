@@ -377,6 +377,44 @@ public class ServeTests
     }
 
     [Fact]
+    public async Task ThumbnailEndpoint_ServesJpeg_AndBrowsePageShowsThumbs()
+    {
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault", "secret.txt");
+        string png = ws.PathIn(@"vault\pic.png");
+        using (var bmp = new System.Drawing.Bitmap(640, 480))
+        {
+            using var g = System.Drawing.Graphics.FromImage(bmp);
+            g.Clear(System.Drawing.Color.SteelBlue);
+            bmp.Save(png, System.Drawing.Imaging.ImageFormat.Png);
+        }
+        var host = new FakeHost();
+        var engine = ws.NewEngine(host);
+        engine.Lock(vault, Pw("s3cret"), everyone: false, force: false);
+        var entry = engine.Index.Find(ws.PathIn("vault"))!;
+
+        using var server = new RunningServer(engine.Index, host);
+        await server.Client.PostAsync($"/f/{entry.Id}/login", PwForm("s3cret"));
+
+        // The thumbnail endpoint returns a JPEG derived from the PNG.
+        var thumb = await server.Client.GetAsync($"/browse/{entry.Id}/pic.png?thumb=1");
+        Assert.Equal(HttpStatusCode.OK, thumb.StatusCode);
+        Assert.Equal("image/jpeg", thumb.Content.Headers.ContentType?.MediaType);
+        byte[] bytes = await thumb.Content.ReadAsByteArrayAsync();
+        Assert.True(bytes.Length > 2 && bytes[0] == 0xFF && bytes[1] == 0xD8);
+
+        // Without ?thumb=1 the original PNG is served.
+        var original = await server.Client.GetAsync($"/browse/{entry.Id}/pic.png");
+        Assert.Equal(HttpStatusCode.OK, original.StatusCode);
+        byte[] orig = await original.Content.ReadAsByteArrayAsync();
+        Assert.True(orig.Length > 4 && orig[0] == 0x89 && orig[1] == (byte)'P');
+
+        // The directory listing renders a thumbnail cell for the image.
+        var listing = await server.Client.GetAsync($"/browse/{entry.Id}/");
+        Assert.Contains("class=\"thumb\"", await listing.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
     public void ServeOptions_Parse_Validates()
     {
         var options = ServeOptions.Parse(ParsedCommand.Parse(
