@@ -66,6 +66,7 @@ static int Run(string[] args, ConsoleHost host)
         case "list": return CommandList(parsed, engine);
         case "status": return CommandStatus(parsed, engine);
         case "passwd": return CommandPasswd(parsed, engine);
+        case "master": return CommandMaster(parsed, engine);
         case "recover": return CommandRecover(parsed, engine);
         case "remove": return CommandRemove(parsed, engine);
         case "serve": return CommandServe(parsed, engine, host);
@@ -177,6 +178,52 @@ static int CommandPasswd(ParsedCommand parsed, FolderLockEngine engine)
     return 0;
 }
 
+static int CommandMaster(ParsedCommand parsed, FolderLockEngine engine)
+{
+    parsed.RequireNoUnknown("password", "password-stdin", "old-password", "force");
+    parsed.RequireAtLeastOnePath();
+
+    string action = parsed.Paths[0].Trim().ToLowerInvariant();
+    switch (action)
+    {
+        case "set":
+        {
+            if (parsed.HasFlag("password"))
+                throw new UsageException("--password requires a value (or use --password=value).");
+            bool useStdin = parsed.HasFlag("password-stdin");
+            if (parsed.HasOption("password") && useStdin)
+                throw new UsageException("use either --password or --password-stdin, not both.");
+
+            var newRequest = new PasswordRequest
+            {
+                FlagValue = parsed.PeekOption("password"),
+                UseStdin = useStdin,
+                EnvVarName = "FOLDERLOCK_PASSWORD",
+                PromptText = "New master password: ",
+            };
+            var oldRequest = new PasswordRequest
+            {
+                FlagValue = parsed.PeekOption("old-password"),
+                UseStdin = false,
+                EnvVarName = "FOLDERLOCK_OLD_PASSWORD",
+                PromptText = "Current master password: ",
+            };
+
+            engine.SetMasterPassword(newRequest, oldRequest, force: parsed.HasFlag("force"));
+            return 0;
+        }
+        case "clear":
+            engine.ClearMasterPassword();
+            return 0;
+        case "status":
+            engine.MasterPasswordStatus();
+            return 0;
+        default:
+            throw new UsageException(
+                $"unknown 'master' action '{action}'. Use: master set | clear | status.");
+    }
+}
+
 static int CommandRecover(ParsedCommand parsed, FolderLockEngine engine)
 {
     parsed.RequireNoUnknown("force", "fast");
@@ -260,9 +307,19 @@ MANAGEMENT
       --fast                          Skip the descendant sweep.
   remove <path> [--force]             Forget the index entry (does not change the item itself).
 
+MASTER PASSWORD (serve-wide key)
+  master set [options]                Set or change the master password — one password that
+  master clear                        opens EVERY item in 'serve', in addition to each item's
+  master status                       own password. Stored in the index like any password.
+      --password <pw>                 The new master password.
+      --password-stdin                Read it from stdin.
+      --old-password <pw>             Current master password (asked interactively if omitted).
+      --force                         Replace without verifying the current one.
+
 SERVING (browse/play locked items from a browser)
   serve [options]                      Start an HTTP server over the index. Each item opens behind
-                                         its own FolderLock password (verified against the index).
+                                         its own FolderLock password (verified against the index),
+                                         or the master password if one is set ('master set').
                                          Locked items are read via backup semantics — the deny ACEs
                                          never move, so items stay locked on disk while served.
                                          Falls back to stripping the ACEs per session if the
@@ -292,6 +349,7 @@ EXAMPLES
   folderlock hide C:\Users\con_k\notes --recursive
   folderlock list
   folderlock serve --open   (browse locked items in a browser)
+  folderlock master set     (one password for every item in serve)
   folderlock recover E:\data   (after forgetting the password)
 
 NOTES

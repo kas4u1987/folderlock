@@ -377,6 +377,25 @@ Check "logout re-applies the deny (strip mode)" {
     $acl = Get-Acl $vault
     @($acl.Access | Where-Object { $_.AccessControlType -eq 'Deny' -and ([uint32]$_.FileSystemRights -band 0xA9) -eq 0xA9 }).Count -ge 1
 }
+Check "master set via CLI while the server runs" {
+    (Invoke-Fl @("master", "set", "--password", "m1")).ExitCode -eq 0
+}
+Check "master status reports set" {
+    (Invoke-Fl @("master", "status")).Output -match "Master password: set"
+}
+$msess = $null
+$null = Invoke-WebRequest "http://localhost:$servePort/f/$serveId/login" -Method POST -Body @{password="m1"} -SessionVariable msess -UseBasicParsing -TimeoutSec 10
+Check "master password opens the item (live index reload)" {
+    $landing = Invoke-WebRequest "http://localhost:$servePort/" -WebSession $msess -UseBasicParsing -TimeoutSec 5
+    $browse = Invoke-WebRequest "http://localhost:$servePort/browse/$serveId/" -WebSession $msess -UseBasicParsing -TimeoutSec 5
+    ($landing.Content -match "Master session") -and
+    ($browse.StatusCode -eq 200) -and
+    ($browse.Content -match "secret.txt")
+}
+Check "login page has the show/hide password toggle" {
+    $page = Invoke-WebRequest "http://localhost:$servePort/f/$serveId" -UseBasicParsing -TimeoutSec 5
+    ($page.Content -match "togglePw") -and ($page.Content -match "master password")
+}
 Check "server stops" {
     $serveProc | Stop-Process -Force -ErrorAction SilentlyContinue
     $serveProc.WaitForExit()

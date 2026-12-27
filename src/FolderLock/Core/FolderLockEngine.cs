@@ -472,6 +472,58 @@ public sealed class FolderLockEngine
             : $"Password set for '{rp.Normalized}'.");
     }
 
+    // ------------------------------------------------------ master password
+
+    /// <summary>True when a master password is set (the serve-wide key).</summary>
+    public bool HasMasterPassword => _index.MasterPassword is not null;
+
+    /// <summary>
+    /// Set or change the master password — the one password that opens every
+    /// item in 'serve', in addition to each item's own password.
+    /// </summary>
+    public void SetMasterPassword(PasswordRequest newPassword, PasswordRequest oldPassword, bool force)
+    {
+        if (_index.MasterPassword is not null && !force)
+        {
+            var current = PasswordResolver.Resolve(oldPassword, _host, confirm: false);
+            if (!PasswordHasher.Verify(current, _index.MasterPassword))
+                throw new FolderLockException("incorrect current master password.");
+        }
+
+        var fresh = PasswordResolver.Resolve(newPassword, _host);
+        bool hadOne = _index.MasterPassword is not null;
+        _index.MasterPassword = PasswordHasher.Create(fresh, _passwordIterations);
+        _index.Save();
+
+        _host.Info(hadOne
+            ? "Master password changed. It opens every item in 'serve'."
+            : "Master password set. It opens every item in 'serve' (besides each item's own password).");
+    }
+
+    public void ClearMasterPassword()
+    {
+        if (_index.MasterPassword is null)
+        {
+            _host.Info("No master password is set.");
+            return;
+        }
+
+        _index.MasterPassword = null;
+        _index.Save();
+        _host.Info("Master password cleared. 'serve' falls back to each item's own password.");
+    }
+
+    public void MasterPasswordStatus()
+    {
+        if (_index.MasterPassword is null)
+            _host.Info("Master password: not set. Use 'folderlock master set' to create one " +
+                       "(it opens every item in 'serve').");
+        else
+            _host.Info($"Master password: set ({_index.MasterPassword.Algorithm}, " +
+                       $"{_index.MasterPassword.Iterations:N0} iterations). " +
+                       "It opens every item in 'serve'.");
+    }
+
     // ---------------------------------------------------------------- recover
 
     public void Recover(string pathInput, bool force, bool fast)

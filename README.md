@@ -86,6 +86,7 @@ the password).
 | `list [--json]` | List items FolderLock tracks (locked and hidden). |
 | `status <path> [--json]` | Index + live state of one item (deny ACE present? attributes?). |
 | `passwd <path>` | Set or change the password (`--old-password`, `--force`). |
+| `master set` / `master clear` / `master status` | The serve-wide key: one password that opens **every** item in `serve` (same password sources as `passwd`). |
 | `recover <path>` | Restore access **without** a working password or index entry. |
 | `remove <path>` | Forget the index entry (does not change the item itself). |
 
@@ -93,7 +94,7 @@ the password).
 
 | Command | Effect |
 | --- | --- |
-| `serve [--port N] [--bind P] [--session-hours N] [--strip] [--open]` | HTTP server over the index. Each item opens behind its own FolderLock password (verified against the index verifier). |
+| `serve [--port N] [--bind P] [--session-hours N] [--strip] [--open]` | HTTP server over the index. Each item opens behind its own FolderLock password (verified against the index verifier), or the master password if one is set. |
 
 Locked items are read via **backup semantics** (`SeBackupPrivilege` +
 `FILE_FLAG_BACKUP_SEMANTICS`): the deny ACEs never move, so an item stays
@@ -109,7 +110,19 @@ on log out, the "Re-lock now" button, session expiry or server shutdown
   `netsh http add urlacl url=http://+:8899/ user=DOMAIN\username`.
 - Video/audio play inline with seeking (HTTP Range requests); images, text
   and PDFs render in the browser; anything else downloads (`?dl=1` forces
-  download).
+  download). The login form has a **show/hide** toggle next to the password
+  field.
+- **Master password** (`folderlock master set`): one password that opens every
+  item in the browser, in addition to each item's own password. Logging in
+  with it creates a *master session* — the landing page then opens all items
+  directly. It is stored in the index like any password (PBKDF2) and is picked
+  up by a running server without a restart.
+- **Autostart**: a logon task (`FolderLockServe`) runs
+  `C:\Users\con_k\scripts\run_folderlock_serve.ps1`, which relaunches
+  `folderlock serve --port 9095 --bind 127.0.0.1` (logs:
+  `C:\Users\con_k\folderlock_serve.{log,err}`). The tailscaled side
+  (`tailscale serve --bg --https=9443 http://127.0.0.1:9095`) persists on its
+  own across reboots.
 - Combined with `tailscale serve`: bind FolderLock to `127.0.0.1` (not
   `localhost` — HTTP.sys then grabs the wildcard `::` port and blocks
   tailscaled's bind), and give the proxy its own HTTPS port:
@@ -140,6 +153,7 @@ echo hunter2 | folderlock unlock D:\Projects\secret --password-stdin
 folderlock hide C:\Users\con_k\notes --recursive
 folderlock list
 folderlock serve --open        # browse/play locked items in a browser
+folderlock master set          # one password for every item in serve
 folderlock status D:\Projects\secret --json
 folderlock recover E:\data          # forgot the password? see below
 ```
@@ -223,12 +237,12 @@ descendants. Attributes are left as-is (use `unhide` afterwards).
 dotnet test
 ```
 
-92 xUnit tests cover the password hasher, masked-prompt key capture (shift/capslock
+100 xUnit tests cover the password hasher, masked-prompt key capture (shift/capslock
 characters), index persistence/corruption
 recovery, ACL apply/remove/propagation/protected-child sweep/reparse points,
-the CLI parser, the serve web server (auth gate, directory browsing, file
-serving with Range, path-traversal blocking, ACE strip/re-lock lifecycle),
-and end-to-end engine flows (lock/unlock/hide/unhide tracking,
+the CLI parser, the serve web server (auth gate, master password, directory
+browsing, file serving with Range, path-traversal blocking, ACE strip/re-lock
+lifecycle), and end-to-end engine flows (lock/unlock/hide/unhide tracking,
 recover/remove, wrong passwords, moved items, `--everyone`, file locking).
 
 ## Smoke test

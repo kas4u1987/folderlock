@@ -51,7 +51,8 @@ public sealed class ServeOptions
 /// <summary>
 /// The `serve` web server: browse and play items tracked in the index from a
 /// browser (e.g. over Tailscale). Each item is gated behind its FolderLock
-/// password — verified against the PBKDF2 verifier stored in the index.
+/// password — verified against the PBKDF2 verifier stored in the index — or
+/// the master password, if one is set (it opens every item).
 ///
 /// Locked items are read two ways:
 ///   1. Backup semantics (default when the process holds SeBackupPrivilege):
@@ -65,12 +66,25 @@ public sealed class ServeService
 {
     private const string CookieName = "fls";
 
-    private readonly VaultIndex _index;
     private readonly IHost _host;
     private readonly ServeOptions _options;
     private readonly ConcurrentDictionary<string, Session> _sessions = new(StringComparer.Ordinal);
+    private VaultIndex _index;
 
-    private sealed record Session(string EntryId, string EntryPath, DateTime ExpiresUtc, bool Stripped);
+    private sealed class Session
+    {
+        public required string EntryId { get; init; }
+        public required string EntryPath { get; init; }
+        public required DateTime ExpiresUtc { get; init; }
+
+        /// <summary>True when the session was opened with the master password:
+        /// it passes every item's gate, not just the one it was created for.</summary>
+        public bool Master { get; init; }
+
+        /// <summary>Paths whose deny ACEs are currently stripped (strip mode).
+        /// Re-applied when the session ends.</summary>
+        public ConcurrentDictionary<string, byte> Stripped { get; } = new(StringComparer.OrdinalIgnoreCase);
+    }
 
     /// <summary>True when reads go through backup semantics (ACEs untouched).</summary>
     public bool BackupMode { get; private set; }
@@ -80,6 +94,23 @@ public sealed class ServeService
         _index = index;
         _host = host;
         _options = options;
+    }
+
+    /// <summary>
+    /// Re-read the index from disk so changes made through the CLI while the
+    /// server runs (lock/unlock/hide/passwd/master) take effect without a restart.
+    /// The index file is small; a re-read per request is cheap.
+    /// </summary>
+    private void ReloadIndex()
+    {
+        try
+        {
+            _index = new VaultIndex(_index.FilePath);
+        }
+        catch
+        {
+            // Keep the in-memory copy on a failed reload.
+        }
     }
 
     // ------------------------------------------------------------------ run
@@ -169,7 +200,7 @@ public sealed class ServeService
         // Re-lock anything still stripped so the disk does not stay unlocked.
         foreach ((string token, Session session) in _sessions)
         {
-            if (session.Stripped)
+            if (!session.Stripped.IsEmpty)
                 EndSession(token, session);
         }
 
@@ -201,6 +232,8 @@ public sealed class ServeService
 
     private async Task RouteAsync(HttpListenerContext context)
     {
+        ReloadIndex();
+
         var request = context.Request;
         var response = context.Response;
         string path = request.Url!.AbsolutePath;
@@ -209,7 +242,7 @@ public sealed class ServeService
         if (path == "/" || path == "")
         {
             if (method is not "GET" and not "HEAD") { WriteHtml(response, 405, SimplePage("Method not allowed")); return; }
-            WriteHtml(response, 200, LandingPage());
+            WriteHtml(response, 200, LandingPage(GetAnySession(request)));
             return;
         }
 
@@ -227,7 +260,8 @@ public sealed class ServeService
             {
                 if (entry.Password is not null && GetSession(request, entry.Id) is null)
                 {
-                    WriteHtml(response, 200, LoginPage(entry, error: null));
+                    WriteHtml(response, 200, LoginPage(entry, error: null,
+                        masterSet: _index.MasterPassword is not null));
                     return;
                 }
                 response.Redirect($"/browse/{entry.Id}");
@@ -241,13 +275,19 @@ public sealed class ServeService
                 form.TryGetValue("password", out string? submitted);
                 submitted ??= "";
 
-                if (entry.Password is not null && !PasswordHasher.Verify(submitted, entry.Password))
+                bool itemOk = entry.Password is null || PasswordHasher.Verify(submitted, entry.Password);
+                bool masterOk = _index.MasterPassword is not null
+                                && PasswordHasher.Verify(submitted, _index.MasterPassword);
+
+                if (!itemOk && !masterOk)
                 {
-                    WriteHtml(response, 401, LoginPage(entry, error: "incorrect password."));
+                    WriteHtml(response, 401, LoginPage(entry, error: "incorrect password.",
+                        masterSet: _index.MasterPassword is not null));
                     return;
                 }
 
-                string token = CreateSession(entry);
+                // Master login -> a session that opens every item, not just this one.
+                string token = CreateSession(entry, master: masterOk);
                 SetSessionCookie(response, token);
                 response.Redirect($"/browse/{entry.Id}");
                 response.Close();
@@ -271,21 +311,29 @@ public sealed class ServeService
             // Re-lock (strip-mode sessions only).
             if (subEncoded == "relock" && method == "POST")
             {
-                var session = GetSession(request, entry.Id);
-                if (session is not null && session.Stripped)
+                var relockSession = GetSession(request, entry.Id);
+                if (relockSession is not null)
                 {
-                    ReapplyDenies(entry);
-                    string? relockToken = GetToken(request);
-                    if (relockToken is not null) EndSession(relockToken, session);
+                    if (relockSession.Stripped.TryRemove(entry.Path, out _))
+                        ReapplyDenies(entry);
+
+                    if (!relockSession.Master)
+                    {
+                        // Single-item session: nothing left to browse — end it.
+                        string? relockToken = GetToken(request);
+                        if (relockToken is not null) EndSession(relockToken, relockSession);
+                        ClearSessionCookie(response);
+                    }
+                    // Master session: stay logged in; only this item re-locks.
                 }
-                ClearSessionCookie(response);
                 response.Redirect("/");
                 response.Close();
                 return;
             }
 
             // No session: password-less items open directly; others go to the login page.
-            if (GetSession(request, entry.Id) is null)
+            var session = GetSession(request, entry.Id);
+            if (session is null)
             {
                 if (entry.Password is not null)
                 {
@@ -293,7 +341,14 @@ public sealed class ServeService
                     response.Close();
                     return;
                 }
-                CreateSession(entry);
+                CreateSession(entry, master: false);
+            }
+            else if (!BackupMode && entry.Locked && !session.Stripped.ContainsKey(entry.Path)
+                     && StripDenies(entry))
+            {
+                // Master sessions browse items they have not opened yet: strip this
+                // one's ACEs now so strip-mode reads work (re-applied on session end).
+                session.Stripped[entry.Path] = 0;
             }
 
             if (method is not "GET" and not "HEAD") { WriteHtml(response, 405, SimplePage("Method not allowed")); return; }
@@ -306,11 +361,8 @@ public sealed class ServeService
         if (path == "/logout" && method == "POST")
         {
             string? logoutToken = GetToken(request);
-            if (logoutToken is not null && _sessions.TryRemove(logoutToken, out var session) && session.Stripped)
-            {
-                var entry = _index.Find(session.EntryPath);
-                if (entry is not null) ReapplyDenies(entry);
-            }
+            if (logoutToken is not null && _sessions.TryGetValue(logoutToken, out var session))
+                EndSession(logoutToken, session);
             ClearSessionCookie(response);
             response.Redirect("/");
             response.Close();
@@ -455,12 +507,22 @@ public sealed class ServeService
 
     private Session? GetSession(HttpListenerRequest request, string entryId)
     {
+        var session = GetAnySession(request);
+        if (session is null)
+            return null;
+        if (!session.Master && !string.Equals(session.EntryId, entryId, StringComparison.OrdinalIgnoreCase))
+            return null;
+        return session;
+    }
+
+    /// <summary>The session a request's cookie points at, regardless of which
+    /// item it was created for (master sessions span items).</summary>
+    private Session? GetAnySession(HttpListenerRequest request)
+    {
         string token = GetToken(request);
         if (string.IsNullOrEmpty(token))
             return null;
         if (!_sessions.TryGetValue(token, out var session))
-            return null;
-        if (session.EntryId != entryId)
             return null;
         if (session.ExpiresUtc < DateTime.UtcNow)
         {
@@ -470,23 +532,28 @@ public sealed class ServeService
         return session;
     }
 
-    private string CreateSession(VaultEntry entry)
+    private string CreateSession(VaultEntry entry, bool master)
     {
         // Lazy prune of expired sessions.
-        foreach ((string expiredToken, Session session) in _sessions)
+        foreach ((string expiredToken, Session stale) in _sessions)
         {
-            if (session.ExpiresUtc < DateTime.UtcNow)
+            if (stale.ExpiresUtc < DateTime.UtcNow)
                 _sessions.TryRemove(expiredToken, out _);
         }
 
         string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-        bool stripped = false;
+        var session = new Session
+        {
+            EntryId = entry.Id,
+            EntryPath = entry.Path,
+            ExpiresUtc = DateTime.UtcNow.AddHours(_options.SessionHours),
+            Master = master,
+        };
 
-        if (!BackupMode)
-            stripped = StripDenies(entry);
+        if (!BackupMode && StripDenies(entry))
+            session.Stripped[entry.Path] = 0;
 
-        _sessions[token] = new Session(entry.Id, entry.Path,
-            DateTime.UtcNow.AddHours(_options.SessionHours), stripped);
+        _sessions[token] = session;
         return token;
     }
 
@@ -494,9 +561,9 @@ public sealed class ServeService
     {
         if (_sessions.TryRemove(token, out _))
         {
-            if (session.Stripped)
+            foreach (string strippedPath in session.Stripped.Keys)
             {
-                var entry = _index.Find(session.EntryPath);
+                var entry = _index.Find(strippedPath);
                 if (entry is not null)
                     ReapplyDenies(entry);
             }
@@ -561,7 +628,7 @@ public sealed class ServeService
 
     // ---------------------------------------------------------------- pages
 
-    private string LandingPage()
+    private string LandingPage(Session? session)
     {
         var rows = new StringBuilder();
         foreach (VaultEntry entry in _index.Entries.OrderBy(e => e.Path, StringComparer.OrdinalIgnoreCase))
@@ -577,25 +644,37 @@ public sealed class ServeService
                 .Append("</tr>");
         }
 
+        string masterNote = session is { Master: true }
+            ? "<p class=\"master\">Master session — every item opens directly, no passwords asked.</p>"
+            : "";
+
         string body = $@"
 <h1>FolderLock</h1>
-<p class=""muted"">Items in the index — each opens behind its own FolderLock password.</p>
+{masterNote}
+<p class=""muted"">Items in the index — each opens behind its own FolderLock password{( _index.MasterPassword is not null ? " (or the master password)" : "")}.</p>
 <table>{rows}</table>
 <p class=""muted"">Read mode: {(BackupMode ? "backup semantics (items stay locked on disk)" : "ACE strip (re-locks when a session ends)")}. Sessions last {_options.SessionHours} hour(s).</p>";
 
         return Page("FolderLock", body);
     }
 
-    private static string LoginPage(VaultEntry entry, string? error)
+    private static string LoginPage(VaultEntry entry, string? error, bool masterSet)
     {
         string errorHtml = error is null ? "" : $"<p class=\"error\">{WebUtility.HtmlEncode(error)}</p>";
+        string hint = masterSet
+            ? "<p class=\"muted\">Item password, or the master password.</p>"
+            : "";
         string body = $@"
 <div class=""card"">
 <h1>Password required</h1>
 <p class=""muted"">{WebUtility.HtmlEncode(entry.Path)}</p>
 {errorHtml}
+{hint}
 <form method=""post"" action=""/f/{entry.Id}/login"">
-  <input type=""password"" name=""password"" autofocus placeholder=""FolderLock password"">
+  <div class=""pwfield"">
+    <input type=""password"" id=""pw"" name=""password"" autofocus placeholder=""FolderLock password"">
+    <button type=""button"" id=""pwbtn"" onclick=""togglePw()"">show</button>
+  </div>
   <button type=""submit"">Unlock</button>
 </form>
 <p><a href=""/"">&larr; back to the index</a></p>
@@ -687,11 +766,24 @@ td,th {{ padding:6px 10px; border-bottom:1px solid #232a33; text-align:left; }}
 form.inline {{ display:inline; }}
 button {{ background:#1d242c; color:#d7dde4; border:1px solid #2c3540; border-radius:6px; padding:6px 12px; cursor:pointer; }}
 button:hover {{ background:#242d37; }}
-input[type=password] {{ background:#0c0f13; border:1px solid #2c3540; color:#d7dde4; border-radius:6px; padding:8px 10px; width:240px; display:block; margin:12px 0; }}
+input[type=password], input[type=text] {{ background:#0c0f13; border:1px solid #2c3540; color:#d7dde4; border-radius:6px; padding:8px 10px; width:240px; }}
+.pwfield {{ display:flex; gap:8px; margin:12px 0; }}
+.pwfield input {{ flex:1; width:auto; min-width:0; }}
+.master {{ color:#8fb8ff; }}
 .card {{ background:#161b21; border:1px solid #232a33; border-radius:10px; padding:24px; max-width:420px; margin:48px auto; }}
 .error {{ color:#ff8f8f; }}
 nav {{ margin:8px 0 16px; }}
-</style></head>
+</style>
+<script>
+function togglePw() {{
+  var i = document.getElementById('pw');
+  var b = document.getElementById('pwbtn');
+  var show = i.type === 'password';
+  i.type = show ? 'text' : 'password';
+  b.textContent = show ? 'hide' : 'show';
+  i.focus();
+}}
+</script></head>
 <body><div class=""wrap"">{body}</div></body></html>";
 
     // ------------------------------------------------------------- helpers

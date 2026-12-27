@@ -23,6 +23,12 @@ public sealed class VaultIndex
 
     public List<VaultEntry> Entries { get; } = new();
 
+    /// <summary>
+    /// Optional master password verifier (set via 'folderlock master set').
+    /// In 'serve' it opens every item, in addition to each item's own password.
+    /// </summary>
+    public PasswordSpec? MasterPassword { get; set; }
+
     /// <summary>Non-fatal problems encountered while loading (shown to the user).</summary>
     public List<string> Warnings { get; } = new();
 
@@ -71,6 +77,8 @@ public sealed class VaultIndex
         if (doc.Version != FormatVersion)
             Warnings.Add($"index format version {doc.Version} differs from expected {FormatVersion}; continuing anyway.");
 
+        MasterPassword = doc.MasterPassword;
+
         foreach (var entry in doc.Entries)
         {
             if (string.IsNullOrWhiteSpace(entry.Path))
@@ -116,7 +124,12 @@ public sealed class VaultIndex
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
 
-        var doc = new IndexDocument { Version = FormatVersion, Entries = Entries };
+        var doc = new IndexDocument
+        {
+            Version = FormatVersion,
+            Entries = Entries,
+            MasterPassword = MasterPassword,
+        };
         var json = JsonSerializer.Serialize(doc, JsonOptions);
 
         var tmp = FilePath + ".tmp";
@@ -154,5 +167,6 @@ public sealed class VaultIndex
     {
         public int Version { get; set; } = FormatVersion;
         public List<VaultEntry> Entries { get; set; } = new();
+        public PasswordSpec? MasterPassword { get; set; }
     }
 }

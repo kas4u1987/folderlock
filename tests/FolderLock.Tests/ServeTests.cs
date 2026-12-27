@@ -13,6 +13,13 @@ public class ServeTests
         PromptText = "Password: ",
     };
 
+    private static PasswordRequest Unused() => new()
+    {
+        FlagValue = "unused-old",
+        EnvVarName = "FL_SERVE_TEST_OLD_" + Guid.NewGuid().ToString("N"),
+        PromptText = "Current master password: ",
+    };
+
     private static FormUrlEncodedContent PwForm(string password) =>
         new(new Dictionary<string, string> { ["password"] = password });
 
@@ -262,6 +269,111 @@ public class ServeTests
         Assert.Equal(HttpStatusCode.OK, file.StatusCode);
         Assert.Equal("vault/secret.txt", await file.Content.ReadAsStringAsync());
         Assert.True(AclGuard.HasDeny(api, rule), "backup-mode reads must not touch the ACEs");
+    }
+
+    [Fact]
+    public async Task MasterPassword_OpensEveryItem_MasterSessionSpansItems()
+    {
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault", "secret.txt");
+        var vault2 = ws.MakeTree("vault2", "other.txt");
+        var host = new FakeHost();
+        var engine = ws.NewEngine(host);
+        engine.Lock(vault, Pw("s3cret"), everyone: false, force: false);
+        engine.Lock(vault2, Pw("otherpw"), everyone: false, force: false);
+        engine.SetMasterPassword(Pw("masterpw"), Unused(), force: false);
+        var e1 = engine.Index.Find(ws.PathIn("vault"))!;
+        var e2 = engine.Index.Find(ws.PathIn("vault2"))!;
+
+        using var server = new RunningServer(engine.Index, host);
+
+        // The item's own password still works.
+        var own = await server.Client.PostAsync($"/f/{e1.Id}/login", PwForm("s3cret"));
+        Assert.Equal(HttpStatusCode.Redirect, own.StatusCode);
+        var f1 = await server.Client.GetAsync($"/browse/{e1.Id}/secret.txt");
+        Assert.Equal("vault/secret.txt", await f1.Content.ReadAsStringAsync());
+
+        // Logging into a DIFFERENT item with the master password creates a
+        // master session: it opens vault2 (not its own password) and keeps
+        // access to vault1 (a password this session never saw).
+        var master = await server.Client.PostAsync($"/f/{e2.Id}/login", PwForm("masterpw"));
+        Assert.Equal(HttpStatusCode.Redirect, master.StatusCode);
+
+        var f2 = await server.Client.GetAsync($"/browse/{e2.Id}/other.txt");
+        Assert.Equal(HttpStatusCode.OK, f2.StatusCode);
+        Assert.Equal("vault2/other.txt", await f2.Content.ReadAsStringAsync());
+
+        var f1again = await server.Client.GetAsync($"/browse/{e1.Id}/secret.txt");
+        Assert.Equal(HttpStatusCode.OK, f1again.StatusCode);
+        Assert.Equal("vault/secret.txt", await f1again.Content.ReadAsStringAsync());
+
+        // The landing page announces the master session.
+        var landing = await server.Client.GetAsync("/");
+        Assert.Contains("Master session", await landing.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task MasterPassword_WrongOne_StillRejected()
+    {
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault", "secret.txt");
+        var host = new FakeHost();
+        var engine = ws.NewEngine(host);
+        engine.Lock(vault, Pw("s3cret"), everyone: false, force: false);
+        engine.SetMasterPassword(Pw("masterpw"), Unused(), force: false);
+        var entry = engine.Index.Find(ws.PathIn("vault"))!;
+
+        using var server = new RunningServer(engine.Index, host);
+
+        var wrong = await server.Client.PostAsync($"/f/{entry.Id}/login", PwForm("no-such-pw"));
+        Assert.Equal(HttpStatusCode.Unauthorized, wrong.StatusCode);
+
+        // The login page mentions the master password as an alternative.
+        var page = await server.Client.GetAsync($"/f/{entry.Id}");
+        Assert.Contains("master password", await page.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task MasterSetAfterServerStart_IsPickedUpLive()
+    {
+        // The server re-reads the index per request, so 'folderlock master set'
+        // from another process takes effect without a restart.
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault", "secret.txt");
+        var host = new FakeHost();
+        var engine = ws.NewEngine(host);
+        engine.Lock(vault, Pw("s3cret"), everyone: false, force: false);
+        var entry = engine.Index.Find(ws.PathIn("vault"))!;
+
+        using var server = new RunningServer(engine.Index, host);
+
+        // Set the master password AFTER the server started (separate write to
+        // the same index file — exactly what the CLI does).
+        engine.SetMasterPassword(Pw("late-master"), Unused(), force: false);
+
+        var login = await server.Client.PostAsync($"/f/{entry.Id}/login", PwForm("late-master"));
+        Assert.Equal(HttpStatusCode.Redirect, login.StatusCode);
+        var file = await server.Client.GetAsync($"/browse/{entry.Id}/secret.txt");
+        Assert.Equal(HttpStatusCode.OK, file.StatusCode);
+    }
+
+    [Fact]
+    public async Task LoginPage_HasShowPasswordToggle()
+    {
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault", "secret.txt");
+        var host = new FakeHost();
+        var engine = ws.NewEngine(host);
+        engine.Lock(vault, Pw("s3cret"), everyone: false, force: false);
+        var entry = engine.Index.Find(ws.PathIn("vault"))!;
+
+        using var server = new RunningServer(engine.Index, host);
+
+        var page = await server.Client.GetAsync($"/f/{entry.Id}");
+        string html = await page.Content.ReadAsStringAsync();
+        Assert.Contains("togglePw", html);          // the show/hide script hook
+        Assert.Contains("id=\"pwbtn\"", html);      // the toggle button
+        Assert.Contains("type=\"password\"", html); // still masked by default
     }
 
     [Fact]
