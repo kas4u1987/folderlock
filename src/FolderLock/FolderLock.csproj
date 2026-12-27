@@ -7,11 +7,15 @@
     <Nullable>enable</Nullable>
     <AssemblyName>folderlock</AssemblyName>
     <RootNamespace>FolderLock</RootNamespace>
-    <Version>1.2.0</Version>
+    <Version>1.2.1</Version>
     <Authors>con_k</Authors>
     <Description>Hide and lock files/folders on Windows better than the hidden attribute, with password-gated lock/unlock.</Description>
     <!-- Windows-only tool: the ACL/attribute APIs are Windows-specific by design. -->
     <NoWarn>$(NoWarn);CA1416</NoWarn>
   </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="FolderLock.Tests" />
+  </ItemGroup>
 
 </Project>

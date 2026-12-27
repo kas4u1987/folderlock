@@ -9,7 +9,8 @@ public static class Prompt
 {
     /// <summary>
     /// Read a password showing '*' per character. Enter finishes, Backspace
-    /// deletes, Escape cancels.
+    /// deletes, Escape cancels. Shift/CapsLock/AltGr characters (uppercase,
+    /// symbols) are captured like any other printable character.
     /// </summary>
     public static string ReadSecret(string prompt)
     {
@@ -31,33 +32,63 @@ public static class Prompt
                 return line ?? throw new FolderLockException("could not read password (input is not available).");
             }
 
-            if (key.Key == ConsoleKey.Enter)
+            switch (ProcessKey(key, buffer))
             {
-                Console.WriteLine();
-                break;
-            }
-
-            if (key.Key == ConsoleKey.Backspace)
-            {
-                if (buffer.Length > 0)
-                {
-                    buffer.Remove(buffer.Length - 1, 1);
+                case KeyResult.Finished:
+                    Console.WriteLine();
+                    return buffer.ToString();
+                case KeyResult.Deleted:
                     Console.Write("\b \b");
-                }
-                continue;
-            }
-
-            if (key.Key == ConsoleKey.Escape)
-                throw new FolderLockException("cancelled.");
-
-            if (key.Modifiers == 0 && !char.IsControl(key.KeyChar))
-            {
-                buffer.Append(key.KeyChar);
-                Console.Write('*');
+                    break;
+                case KeyResult.Appended:
+                    Console.Write('*');
+                    break;
+                case KeyResult.Cancelled:
+                    throw new FolderLockException("cancelled.");
+                // Ignored: control combinations — no echo, no capture.
             }
         }
+    }
 
-        return buffer.ToString();
+    internal enum KeyResult
+    {
+        Appended,
+        Deleted,
+        Finished,
+        Cancelled,
+        Ignored,
+    }
+
+    /// <summary>
+    /// One keypress of <see cref="ReadSecret"/>: mutates <paramref name="buffer"/>
+    /// and says what to echo. Pure logic so it can be unit-tested without a console.
+    /// </summary>
+    internal static KeyResult ProcessKey(ConsoleKeyInfo key, StringBuilder buffer)
+    {
+        if (key.Key == ConsoleKey.Enter)
+            return KeyResult.Finished;
+
+        if (key.Key == ConsoleKey.Backspace)
+        {
+            if (buffer.Length == 0)
+                return KeyResult.Ignored;
+            buffer.Remove(buffer.Length - 1, 1);
+            return KeyResult.Deleted;
+        }
+
+        if (key.Key == ConsoleKey.Escape)
+            return KeyResult.Cancelled;
+
+        // Any printable character counts — including Shift/CapsLock/AltGr variants
+        // (their KeyChar is the produced character). Control combos (Ctrl+C, Tab,
+        // arrows…) have control KeyChars and are ignored.
+        if (!char.IsControl(key.KeyChar))
+        {
+            buffer.Append(key.KeyChar);
+            return KeyResult.Appended;
+        }
+
+        return KeyResult.Ignored;
     }
 
     /// <summary>
