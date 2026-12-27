@@ -110,6 +110,12 @@ on log out, the "Re-lock now" button, session expiry or server shutdown
 - Video/audio play inline with seeking (HTTP Range requests); images, text
   and PDFs render in the browser; anything else downloads (`?dl=1` forces
   download).
+- Combined with `tailscale serve`: bind FolderLock to `127.0.0.1` (not
+  `localhost` — HTTP.sys then grabs the wildcard `::` port and blocks
+  tailscaled's bind), and give the proxy its own HTTPS port:
+  `folderlock serve --bind 127.0.0.1 --port 9095` then
+  `tailscale serve --bg --https=9443 http://127.0.0.1:9095` →
+  `https://<machine>.<tailnet>.ts.net:9443/`.
 
 Global: `--verbose` (debug output/stack traces), `-h/--help`, `--version`.
 
