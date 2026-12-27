@@ -323,6 +323,95 @@ public static class AclGuard
     }
 
     /// <summary>
+    /// Walk the tree below <paramref name="rootApiPath"/> and re-add
+    /// <paramref name="rule"/> to descendants whose DACL is protected (they did
+    /// not receive the ACE when it was re-applied to the root). Unprotected
+    /// descendants already got the ACE through propagation and are skipped.
+    /// Idempotent: items that already carry a matching rule are left alone.
+    /// Reparse points are not followed.
+    /// </summary>
+    public static SweepStats ReapplyDenyToProtected(string rootApiPath, FileSystemAccessRule rule)
+    {
+        var stats = new SweepStats();
+        var stack = new Stack<string>();
+        stack.Push(rootApiPath);
+
+        while (stack.Count > 0)
+        {
+            var current = stack.Pop();
+
+            string[] entries;
+            try
+            {
+                entries = Directory.GetFileSystemEntries(current);
+            }
+            catch (Exception)
+            {
+                continue;
+            }
+
+            foreach (var entry in entries)
+            {
+                stats.ItemsScanned++;
+
+                FileAttributes attrs;
+                try
+                {
+                    attrs = File.GetAttributes(entry);
+                }
+                catch (Exception)
+                {
+                    stats.Unreachable++;
+                    continue;
+                }
+
+                bool isDirectory = (attrs & FileAttributes.Directory) != 0;
+
+                try
+                {
+                    FileSystemSecurity security = isDirectory
+                        ? new DirectoryInfo(entry).GetAccessControl()
+                        : new FileInfo(entry).GetAccessControl();
+
+                    bool protectedDacl = isDirectory
+                        ? ((DirectorySecurity)security).AreAccessRulesProtected
+                        : ((FileSecurity)security).AreAccessRulesProtected;
+
+                    if (!protectedDacl)
+                        continue; // propagation already covered it
+
+                    bool alreadyHasRule = security
+                        .GetAccessRules(true, true, typeof(SecurityIdentifier))
+                        .Cast<FileSystemAccessRule>()
+                        .Any(r => IsLockRule(r, rule));
+
+                    if (!alreadyHasRule)
+                    {
+                        security.AddAccessRule(isDirectory
+                            ? rule
+                            : BuildRule(ResolveIdentity(rule.IdentityReference.Value), isDirectory: false));
+                        if (isDirectory)
+                            new DirectoryInfo(entry).SetAccessControl((DirectorySecurity)security);
+                        else
+                            new FileInfo(entry).SetAccessControl((FileSecurity)security);
+                        stats.ItemsCleaned++;
+                        stats.RulesRemoved++;
+                    }
+                }
+                catch (Exception)
+                {
+                    // Cannot touch this item's descriptor; best effort.
+                }
+
+                if (isDirectory && (attrs & FileAttributes.ReparsePoint) == 0)
+                    stack.Push(entry);
+            }
+        }
+
+        return stats;
+    }
+
+    /// <summary>
     /// Best-effort recovery without an index entry: remove FolderLock-like deny
     /// ACEs from the item's own descriptor. Returns how many were removed.
     /// </summary>

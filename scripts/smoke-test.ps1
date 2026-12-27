@@ -103,6 +103,18 @@ function Read-Text {
     [System.IO.File]::ReadAllText($Path)
 }
 
+function Read-SharedText {
+    param([string]$Path)
+    # The serve process keeps its redirected stdout open; read with FileShareReadWrite.
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+        $reader = [System.IO.StreamReader]::new($fs)
+        return $reader.ReadToEnd()
+    } finally {
+        $fs.Dispose()
+    }
+}
+
 function Test-ReadDenied {
     param([string]$Path)
     try {
@@ -295,6 +307,82 @@ Check "status reports Everyone" {
 }
 Check "unlock --everyone" { (Invoke-Fl @("unlock", $vault, "--password", "e1")).ExitCode -eq 0 }
 
+# --------------------------------------------------------------------- serve
+Write-Host "[serve]"
+Check "lock fresh vault for serve" {
+    (Invoke-Fl @("lock", $vault, "--password", "sv1", "--force")).ExitCode -eq 0
+}
+
+function Get-FreePort {
+    $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $l.Start()
+    $p = ([System.Net.IPEndPoint]$l.LocalEndpoint).Port
+    $l.Stop()
+    return $p
+}
+
+$servePort = Get-FreePort
+$serveOut = Join-Path $WorkDir "serve.out.log"
+$serveErr = Join-Path $WorkDir "serve.err.log"
+$serveProc = Start-Process $ExePath -ArgumentList @("serve", "--port", $servePort, "--bind", "localhost") -PassThru -WindowStyle Hidden -RedirectStandardOutput $serveOut -RedirectStandardError $serveErr
+
+$serveReady = $false
+for ($i = 0; $i -lt 40; $i++) {
+    Start-Sleep -Milliseconds 250
+    try {
+        $null = Invoke-WebRequest "http://localhost:$servePort/" -UseBasicParsing -TimeoutSec 2
+        $serveReady = $true
+        break
+    } catch { }
+}
+
+$entries = (Invoke-Fl @("list", "--json")).Output | ConvertFrom-Json
+$serveId = ($entries.entries | Where-Object { $_.path -eq $vault }).id
+
+Check "serve starts and lists the index" {
+    $serveReady -and
+    ((Invoke-WebRequest "http://localhost:$servePort/" -UseBasicParsing -TimeoutSec 5).Content -match [regex]::Escape($vault))
+}
+Check "login with wrong password rejected" {
+    try {
+        $null = Invoke-WebRequest "http://localhost:$servePort/f/$serveId/login" -Method POST -Body @{password="bad"} -UseBasicParsing -TimeoutSec 5
+        $false
+    } catch { $_.Exception.Response.StatusCode.value__ -eq 401 }
+}
+
+$flsess = $null
+$null = Invoke-WebRequest "http://localhost:$servePort/f/$serveId/login" -Method POST -Body @{password="sv1"} -SessionVariable flsess -UseBasicParsing -TimeoutSec 10
+
+Check "login opens browse and serves the file" {
+    $browse = Invoke-WebRequest "http://localhost:$servePort/browse/$serveId/" -WebSession $flsess -UseBasicParsing -TimeoutSec 5
+    $file = Invoke-WebRequest "http://localhost:$servePort/browse/$serveId/secret.txt" -WebSession $flsess -UseBasicParsing -TimeoutSec 5
+    ($browse.StatusCode -eq 200) -and
+    ($browse.Content -match "secret.txt") -and
+    ($file.Content -eq "top secret")
+}
+Check "range request returns 206" {
+    $file = Invoke-WebRequest "http://localhost:$servePort/browse/$serveId/secret.txt" -WebSession $flsess -Headers @{Range="bytes=0-3"} -UseBasicParsing -TimeoutSec 5
+    ($file.StatusCode -eq 206) -and ($file.Content -eq "top ")
+}
+Check "deny stripped while session open (strip mode)" {
+    $log = Read-SharedText $serveOut
+    if ($log -notmatch "ACE strip") { return $true }  # backup mode: ACEs never move
+    $acl = Get-Acl $vault
+    @($acl.Access | Where-Object { $_.AccessControlType -eq 'Deny' -and ([uint32]$_.FileSystemRights -band 0xA9) -eq 0xA9 }).Count -eq 0
+}
+Check "logout re-applies the deny (strip mode)" {
+    $log = Read-SharedText $serveOut
+    if ($log -notmatch "ACE strip") { return $true }
+    $null = Invoke-WebRequest "http://localhost:$servePort/logout" -Method POST -WebSession $flsess -UseBasicParsing -TimeoutSec 5
+    $acl = Get-Acl $vault
+    @($acl.Access | Where-Object { $_.AccessControlType -eq 'Deny' -and ([uint32]$_.FileSystemRights -band 0xA9) -eq 0xA9 }).Count -ge 1
+}
+Check "server stops" {
+    $serveProc | Stop-Process -Force -ErrorAction SilentlyContinue
+    $serveProc.WaitForExit()
+    $true
+}
+
 # ------------------------------------------------------------------- summary
 Write-Host ""
 Write-Host ("Results: " + $script:Pass + " passed, " + $script:Fail + " failed")
@@ -302,7 +390,12 @@ Write-Host ("Results: " + $script:Pass + " passed, " + $script:Fail + " failed")
 if ($KeepWorkspace) {
     Write-Host ("Workspace kept at: " + $WorkDir)
 } else {
-    # Strip leftover deny ACEs so the scratch tree can be deleted, then remove it.
+    # Normalize any leftover locked state (the serve section re-locks the vault)
+    # so the scratch tree can be deleted.
+    foreach ($target in @($vault, $vault2, $loose)) {
+        if (Test-Path $target) { $null = Invoke-Fl @("unlock", $target, "--force") }
+    }
+
     try {
         Remove-Item $WorkDir -Recurse -Force -ErrorAction Stop
     } catch {

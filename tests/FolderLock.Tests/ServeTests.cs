@@ -1,0 +1,288 @@
+using System.Net;
+using FolderLock.Cli;
+using FolderLock.Core;
+
+namespace FolderLock.Tests;
+
+public class ServeTests
+{
+    private static PasswordRequest Pw(string value) => new()
+    {
+        FlagValue = value,
+        EnvVarName = "FL_SERVE_TEST_UNUSED_" + Guid.NewGuid().ToString("N"),
+        PromptText = "Password: ",
+    };
+
+    private static FormUrlEncodedContent PwForm(string password) =>
+        new(new Dictionary<string, string> { ["password"] = password });
+
+    private static int FreePort()
+    {
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        return port;
+    }
+
+    /// <summary>Starts a ServeService on a free localhost port and waits until it answers.</summary>
+    private sealed class RunningServer : IDisposable
+    {
+        public HttpClient Client { get; }
+        public string BaseUrl { get; }
+        public ServeService Service { get; }
+
+        private readonly CancellationTokenSource _cts = new();
+        private readonly Task _serverTask;
+
+        public RunningServer(VaultIndex index, FakeHost host, bool forceStrip = false)
+        {
+            int port = FreePort();
+            BaseUrl = $"http://localhost:{port}";
+            Service = new ServeService(index, host, new ServeOptions
+            {
+                Port = port,
+                Bind = "localhost",
+                ForceStrip = forceStrip,
+            });
+            _serverTask = Task.Run(() => Service.Run(_cts.Token));
+
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (DateTime.UtcNow < deadline)
+            {
+                if (_serverTask.IsCompleted)
+                    _serverTask.GetAwaiter().GetResult(); // surface a bind failure immediately
+
+                using var probe = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+                try
+                {
+                    probe.GetStringAsync(BaseUrl + "/").GetAwaiter().GetResult();
+                    break;
+                }
+                catch (Exception)
+                {
+                    Thread.Sleep(50);
+                }
+            }
+
+            Client = new HttpClient(new HttpClientHandler { UseCookies = true, AllowAutoRedirect = false })
+            {
+                BaseAddress = new Uri(BaseUrl),
+            };
+        }
+
+        public void Dispose()
+        {
+            _cts.Cancel();
+            try { _serverTask.GetAwaiter().GetResult(); } catch { /* shutdown noise */ }
+            _cts.Dispose();
+            Client.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task Landing_ListsEntries_WithStatus()
+    {
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault", "secret.txt");
+        var host = new FakeHost();
+        var engine = ws.NewEngine(host);
+        engine.Lock(vault, Pw("pw"), everyone: false, force: false);
+        var entry = engine.Index.Find(ws.PathIn("vault"))!;
+
+        using var server = new RunningServer(engine.Index, host);
+
+        var resp = await server.Client.GetAsync("/");
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        string html = await resp.Content.ReadAsStringAsync();
+        Assert.Contains("vault", html);
+        Assert.Contains("LOCKED", html);
+        Assert.Contains(entry.Id, html);
+    }
+
+    [Fact]
+    public async Task Login_ThenBrowse_ServeFile_AndRange()
+    {
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault", "secret.txt");
+        var host = new FakeHost();
+        var engine = ws.NewEngine(host);
+        engine.Lock(vault, Pw("s3cret"), everyone: false, force: false);
+        var entry = engine.Index.Find(ws.PathIn("vault"))!;
+        string expected = "vault/secret.txt";
+
+        using var server = new RunningServer(engine.Index, host);
+
+        // Unauthenticated browse -> redirect to the login page.
+        var r1 = await server.Client.GetAsync($"/browse/{entry.Id}/");
+        Assert.Equal(HttpStatusCode.Redirect, r1.StatusCode);
+        Assert.EndsWith($"/f/{entry.Id}", r1.Headers.Location?.OriginalString);
+
+        // Wrong password -> 401.
+        var r2 = await server.Client.PostAsync($"/f/{entry.Id}/login", PwForm("nope"));
+        Assert.Equal(HttpStatusCode.Unauthorized, r2.StatusCode);
+
+        // Correct password -> redirect + session cookie.
+        var r3 = await server.Client.PostAsync($"/f/{entry.Id}/login", PwForm("s3cret"));
+        Assert.Equal(HttpStatusCode.Redirect, r3.StatusCode);
+
+        // Directory listing.
+        var r4 = await server.Client.GetAsync($"/browse/{entry.Id}/");
+        Assert.Equal(HttpStatusCode.OK, r4.StatusCode);
+        Assert.Contains("secret.txt", await r4.Content.ReadAsStringAsync());
+
+        // Full file.
+        var r5 = await server.Client.GetAsync($"/browse/{entry.Id}/secret.txt");
+        Assert.Equal(HttpStatusCode.OK, r5.StatusCode);
+        Assert.Equal(expected, await r5.Content.ReadAsStringAsync());
+
+        // Range request (video/audio seeking relies on this).
+        using var ranged = new HttpRequestMessage(HttpMethod.Get, $"/browse/{entry.Id}/secret.txt");
+        ranged.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 3);
+        var r6 = await server.Client.SendAsync(ranged);
+        Assert.Equal(HttpStatusCode.PartialContent, r6.StatusCode);
+        Assert.Equal($"bytes 0-3/{expected.Length}", r6.Content.Headers.ContentRange?.ToString());
+        Assert.Equal(expected[..4], await r6.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task NestedDirectories_AreListedAndServed()
+    {
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault", "secret.txt");
+        Directory.CreateDirectory(ws.PathIn(@"vault\sub"));
+        File.WriteAllText(ws.PathIn(@"vault\sub\inner.txt"), "inner");
+        var host = new FakeHost();
+        var engine = ws.NewEngine(host);
+        engine.Lock(vault, Pw("s3cret"), everyone: false, force: false);
+        var entry = engine.Index.Find(ws.PathIn("vault"))!;
+
+        using var server = new RunningServer(engine.Index, host);
+
+        await server.Client.PostAsync($"/f/{entry.Id}/login", PwForm("s3cret"));
+
+        var listing = await server.Client.GetAsync($"/browse/{entry.Id}/");
+        Assert.Contains("sub", await listing.Content.ReadAsStringAsync());
+
+        var inner = await server.Client.GetAsync($"/browse/{entry.Id}/sub/inner.txt");
+        Assert.Equal(HttpStatusCode.OK, inner.StatusCode);
+        Assert.Equal("inner", await inner.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task PathTraversal_IsBlocked()
+    {
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault", "secret.txt");
+        File.WriteAllText(ws.PathIn("outside.txt"), "outside");
+        var host = new FakeHost();
+        var engine = ws.NewEngine(host);
+        engine.Lock(vault, Pw("s3cret"), everyone: false, force: false);
+        var entry = engine.Index.Find(ws.PathIn("vault"))!;
+
+        using var server = new RunningServer(engine.Index, host);
+        await server.Client.PostAsync($"/f/{entry.Id}/login", PwForm("s3cret"));
+
+        // %5c is a backslash: Uri keeps the dot-segment inside one path segment,
+        // the server decodes it and the prefix check must reject the escape.
+        var resp = await server.Client.GetAsync($"/browse/{entry.Id}/..%5coutside.txt");
+        Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+    }
+
+    [Fact]
+    public async Task HiddenOnlyItem_OpensWithoutPassword()
+    {
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault", "secret.txt");
+        var host = new FakeHost();
+        var engine = ws.NewEngine(host);
+        engine.Hide(new[] { vault }, recursive: false);
+        var entry = engine.Index.Find(ws.PathIn("vault"))!;
+
+        using var server = new RunningServer(engine.Index, host);
+
+        // No password set -> browse opens directly, no login page.
+        var listing = await server.Client.GetAsync($"/browse/{entry.Id}/");
+        Assert.Equal(HttpStatusCode.OK, listing.StatusCode);
+        Assert.Contains("secret.txt", await listing.Content.ReadAsStringAsync());
+
+        var file = await server.Client.GetAsync($"/browse/{entry.Id}/secret.txt");
+        Assert.Equal(HttpStatusCode.OK, file.StatusCode);
+        Assert.Equal("vault/secret.txt", await file.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task StripMode_RemovesDeniesForSession_AndReappliesOnLogout()
+    {
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault", "secret.txt");
+        var host = new FakeHost();
+        var engine = ws.NewEngine(host);
+        engine.Lock(vault, Pw("s3cret"), everyone: false, force: false);
+        var entry = engine.Index.Find(ws.PathIn("vault"))!;
+        var rule = AclGuard.BuildRuleForEntry(entry);
+        string api = Paths.ToApiPath(entry.Path);
+        Assert.True(AclGuard.HasDeny(api, rule));
+
+        using var server = new RunningServer(engine.Index, host, forceStrip: true);
+        Assert.False(server.Service.BackupMode);
+
+        var login = await server.Client.PostAsync($"/f/{entry.Id}/login", PwForm("s3cret"));
+        Assert.Equal(HttpStatusCode.Redirect, login.StatusCode);
+        Assert.False(AclGuard.HasDeny(api, rule), "deny ACE should be stripped while the session is open");
+
+        var file = await server.Client.GetAsync($"/browse/{entry.Id}/secret.txt");
+        Assert.Equal(HttpStatusCode.OK, file.StatusCode);
+        Assert.Equal("vault/secret.txt", await file.Content.ReadAsStringAsync());
+
+        var logout = await server.Client.PostAsync("/logout",
+            new FormUrlEncodedContent(Array.Empty<KeyValuePair<string, string>>()));
+        Assert.Equal(HttpStatusCode.Redirect, logout.StatusCode);
+        Assert.True(AclGuard.HasDeny(api, rule), "deny ACE should be back after logout");
+    }
+
+    [Fact]
+    public async Task BackupMode_KeepsDeniesWhileServing()
+    {
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault", "secret.txt");
+        var host = new FakeHost();
+        var engine = ws.NewEngine(host);
+        engine.Lock(vault, Pw("s3cret"), everyone: false, force: false);
+        var entry = engine.Index.Find(ws.PathIn("vault"))!;
+        var rule = AclGuard.BuildRuleForEntry(entry);
+        string api = Paths.ToApiPath(entry.Path);
+
+        using var server = new RunningServer(engine.Index, host);
+        if (!server.Service.BackupMode)
+            return; // this token has no SeBackupPrivilege; the strip path is covered above
+
+        await server.Client.PostAsync($"/f/{entry.Id}/login", PwForm("s3cret"));
+        var file = await server.Client.GetAsync($"/browse/{entry.Id}/secret.txt");
+        Assert.Equal(HttpStatusCode.OK, file.StatusCode);
+        Assert.Equal("vault/secret.txt", await file.Content.ReadAsStringAsync());
+        Assert.True(AclGuard.HasDeny(api, rule), "backup-mode reads must not touch the ACEs");
+    }
+
+    [Fact]
+    public void ServeOptions_Parse_Validates()
+    {
+        var options = ServeOptions.Parse(ParsedCommand.Parse(
+            new[] { "serve", "--port", "9001", "--session-hours", "3", "--strip" }));
+        Assert.Equal(9001, options.Port);
+        Assert.Equal(3, options.SessionHours);
+        Assert.True(options.ForceStrip);
+        Assert.Equal("+", options.Bind);
+
+        Assert.Throws<UsageException>(() =>
+            ServeOptions.Parse(ParsedCommand.Parse(new[] { "serve", "--port", "abc" })));
+        Assert.Throws<UsageException>(() =>
+            ServeOptions.Parse(ParsedCommand.Parse(new[] { "serve", "--port", "70000" })));
+        Assert.Throws<UsageException>(() =>
+            ServeOptions.Parse(ParsedCommand.Parse(new[] { "serve", "--session-hours", "0" })));
+        Assert.Throws<UsageException>(() =>
+            ServeOptions.Parse(ParsedCommand.Parse(new[] { "serve", "somepath" })));
+        Assert.Throws<UsageException>(() =>
+            ServeOptions.Parse(ParsedCommand.Parse(new[] { "serve", "--bogus" })));
+    }
+}

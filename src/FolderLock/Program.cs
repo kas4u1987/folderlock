@@ -68,6 +68,7 @@ static int Run(string[] args, ConsoleHost host)
         case "passwd": return CommandPasswd(parsed, engine);
         case "recover": return CommandRecover(parsed, engine);
         case "remove": return CommandRemove(parsed, engine);
+        case "serve": return CommandServe(parsed, engine, host);
         default:
             throw new UsageException($"unknown command '{parsed.Command}'. Run 'folderlock help' for usage.");
     }
@@ -192,6 +193,21 @@ static int CommandRemove(ParsedCommand parsed, FolderLockEngine engine)
     return 0;
 }
 
+static int CommandServe(ParsedCommand parsed, FolderLockEngine engine, IHost host)
+{
+    var options = ServeOptions.Parse(parsed);
+
+    using var cancellationTokenSource = new CancellationTokenSource();
+    Console.CancelKeyPress += (_, e) =>
+    {
+        e.Cancel = true; // let the server shut down (re-locking stripped items) cleanly
+        cancellationTokenSource.Cancel();
+    };
+
+    var service = new ServeService(engine.Index, host, options);
+    return service.Run(cancellationTokenSource.Token).GetAwaiter().GetResult();
+}
+
 static void PrintVersion()
 {
     var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0";
@@ -244,6 +260,23 @@ MANAGEMENT
       --fast                          Skip the descendant sweep.
   remove <path> [--force]             Forget the index entry (does not change the item itself).
 
+SERVING (browse/play locked items from a browser)
+  serve [options]                      Start an HTTP server over the index. Each item opens behind
+                                         its own FolderLock password (verified against the index).
+                                         Locked items are read via backup semantics — the deny ACEs
+                                         never move, so items stay locked on disk while served.
+                                         Falls back to stripping the ACEs per session if the
+                                         process lacks SeBackupPrivilege (they return on log out).
+      --port <n>                       Port to listen on (default 8899).
+      --bind <prefix>                  Bind prefix: + (all interfaces, default), localhost, or an IP.
+      --session-hours <n>              Session lifetime in hours (default 24).
+      --strip                          Force ACE-strip mode even when backup semantics are available.
+      --open                           Open the URL in the default browser.
+  Non-localhost binds need a one-time HTTP.sys reservation (admin):
+    netsh http add urlacl url=http://+:8899/ user=DOMAIN\username
+  On a tailnet, plain HTTP is fine — Tailscale encrypts the hop. Reach it at
+  http://<tailscale-ip>:<port>/ from any of your devices.
+
 GLOBAL
   --verbose                           Print debug details and stack traces.
   -h, --help                          Show this help.
@@ -258,6 +291,7 @@ EXAMPLES
   echo hunter2 | folderlock unlock D:\Projects\secret --password-stdin
   folderlock hide C:\Users\con_k\notes --recursive
   folderlock list
+  folderlock serve --open   (browse locked items in a browser)
   folderlock recover E:\data   (after forgetting the password)
 
 NOTES

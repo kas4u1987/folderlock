@@ -89,6 +89,28 @@ the password).
 | `recover <path>` | Restore access **without** a working password or index entry. |
 | `remove <path>` | Forget the index entry (does not change the item itself). |
 
+### Serving (browse/play from a browser)
+
+| Command | Effect |
+| --- | --- |
+| `serve [--port N] [--bind P] [--session-hours N] [--strip] [--open]` | HTTP server over the index. Each item opens behind its own FolderLock password (verified against the index verifier). |
+
+Locked items are read via **backup semantics** (`SeBackupPrivilege` +
+`FILE_FLAG_BACKUP_SEMANTICS`): the deny ACEs never move, so an item stays
+locked on disk while it is being served. If the process cannot enable the
+privilege, `serve` falls back to stripping the ACEs per session — they return
+on log out, the "Re-lock now" button, session expiry or server shutdown
+(`--strip` forces this mode).
+
+- Bind `+` (all interfaces) by default so the server is reachable over
+  Tailscale at `http://<tailscale-ip>:<port>/` — plain HTTP is fine there,
+  the WireGuard hop is already encrypted. Non-localhost binds need a one-time
+  HTTP.sys reservation (admin):
+  `netsh http add urlacl url=http://+:8899/ user=DOMAIN\username`.
+- Video/audio play inline with seeking (HTTP Range requests); images, text
+  and PDFs render in the browser; anything else downloads (`?dl=1` forces
+  download).
+
 Global: `--verbose` (debug output/stack traces), `-h/--help`, `--version`.
 
 ### Password sources (priority order)
@@ -111,6 +133,7 @@ folderlock lock D:\Projects\secret --password-stdin
 echo hunter2 | folderlock unlock D:\Projects\secret --password-stdin
 folderlock hide C:\Users\con_k\notes --recursive
 folderlock list
+folderlock serve --open        # browse/play locked items in a browser
 folderlock status D:\Projects\secret --json
 folderlock recover E:\data          # forgot the password? see below
 ```
@@ -194,9 +217,11 @@ descendants. Attributes are left as-is (use `unhide` afterwards).
 dotnet test
 ```
 
-76 xUnit tests cover the password hasher, index persistence/corruption
+84 xUnit tests cover the password hasher, index persistence/corruption
 recovery, ACL apply/remove/propagation/protected-child sweep/reparse points,
-the CLI parser, and end-to-end engine flows (lock/unlock/hide/unhide tracking,
+the CLI parser, the serve web server (auth gate, directory browsing, file
+serving with Range, path-traversal blocking, ACE strip/re-lock lifecycle),
+and end-to-end engine flows (lock/unlock/hide/unhide tracking,
 recover/remove, wrong passwords, moved items, `--everyone`, file locking).
 
 ## Smoke test
