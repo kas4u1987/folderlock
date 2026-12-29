@@ -101,7 +101,9 @@ Locked items are read via **backup semantics** (`SeBackupPrivilege` +
 locked on disk while it is being served. If the process cannot enable the
 privilege, `serve` falls back to stripping the ACEs per session — they return
 on log out, the "Re-lock now" button, session expiry or server shutdown
-(`--strip` forces this mode).
+(`--strip` forces this mode). If the server is killed without a clean
+shutdown, items can be left stripped; the next `serve` start re-applies the
+deny ACEs to everything the index still marks as locked.
 
 - Bind `+` (all interfaces) by default so the server is reachable over
   Tailscale at `http://<tailscale-ip>:<port>/` — plain HTTP is fine there,
@@ -242,7 +244,7 @@ descendants. Attributes are left as-is (use `unhide` afterwards).
 dotnet test
 ```
 
-104 xUnit tests cover the password hasher, masked-prompt key capture (shift/capslock
+105 xUnit tests cover the password hasher, masked-prompt key capture (shift/capslock
 characters), index persistence/corruption
 recovery, ACL apply/remove/propagation/protected-child sweep/reparse points,
 the CLI parser, the serve web server (auth gate, master password, thumbnails,

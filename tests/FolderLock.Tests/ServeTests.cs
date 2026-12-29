@@ -415,6 +415,29 @@ public class ServeTests
     }
 
     [Fact]
+    public async Task ServerStart_HealsLockedItemsMissingDenyAce()
+    {
+        // A previous server instance killed without a clean shutdown leaves
+        // locked items stripped; the next start must re-apply the ACEs.
+        using var ws = new TempWorkspace();
+        var vault = ws.MakeTree("vault", "secret.txt");
+        var host = new FakeHost();
+        var engine = ws.NewEngine(host);
+        engine.Lock(vault, Pw("s3cret"), everyone: false, force: false);
+        var entry = engine.Index.Find(ws.PathIn("vault"))!;
+        var rule = AclGuard.BuildRuleForEntry(entry);
+        string api = Paths.ToApiPath(entry.Path);
+
+        // Simulate the killed-server state: deny ACE gone, index still says locked.
+        AclGuard.RemoveDeny(api, rule);
+        Assert.False(AclGuard.HasDeny(api, rule));
+
+        using var server = new RunningServer(engine.Index, host);
+        Assert.True(AclGuard.HasDeny(api, rule), "startup should re-apply the deny ACE");
+        Assert.Contains("Re-applied deny ACEs", host.AllInfo);
+    }
+
+    [Fact]
     public void ServeOptions_Parse_Validates()
     {
         var options = ServeOptions.Parse(ParsedCommand.Parse(

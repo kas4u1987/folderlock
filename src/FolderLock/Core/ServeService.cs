@@ -119,6 +119,30 @@ public sealed class ServeService
     {
         BackupMode = !_options.ForceStrip && NtBackup.TryEnableSeBackupPrivilege();
 
+        // Heal stale strips: a previous server instance that was killed (not shut
+        // down cleanly) leaves locked items without their deny ACEs — the clean-
+        // shutdown sweep never ran. The index is the source of truth: re-apply
+        // anything marked locked whose root ACE is missing.
+        foreach (VaultEntry entry in _index.Entries)
+        {
+            if (!entry.Locked)
+                continue;
+            try
+            {
+                string api = Paths.ToApiPath(entry.Path);
+                var rule = AclGuard.BuildRuleForEntry(entry);
+                if (!AclGuard.HasDeny(api, rule))
+                {
+                    ReapplyDenies(entry);
+                    _host.Info($"Re-applied deny ACEs to '{entry.Path}' (left stripped by a previous run).");
+                }
+            }
+            catch (Exception ex)
+            {
+                _host.Warn($"could not heal '{entry.Path}': {ex.Message}");
+            }
+        }
+
         string prefix = $"http://{_options.Bind}:{_options.Port}/";
         var listener = new HttpListener();
         listener.Prefixes.Add(prefix);
