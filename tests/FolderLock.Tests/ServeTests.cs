@@ -438,6 +438,23 @@ public class ServeTests
     }
 
     [Fact]
+    public void EnumerateBackup_ListsDirectoryContents_AndStatsChildren()
+    {
+        using var ws = new TempWorkspace();
+        ws.MakeTree("vault", "a.txt", "b.txt");
+        Directory.CreateDirectory(ws.PathIn(@"vault\sub"));
+        File.WriteAllText(ws.PathIn(@"vault\sub\c.txt"), "c");
+
+        List<NtBackup.DirEntry> entries =
+            NtBackup.EnumerateBackup(Paths.ToApiPath(ws.PathIn("vault")));
+
+        Assert.Contains(entries, e => e.Name == "a.txt" && !e.IsDirectory && e.Size > 0);
+        Assert.Contains(entries, e => e.Name == "b.txt" && !e.IsDirectory);
+        Assert.Contains(entries, e => e.Name == "sub" && e.IsDirectory);
+        Assert.DoesNotContain(entries, e => e.Name is "." or "..");
+    }
+
+    [Fact]
     public void ServeOptions_Parse_Validates()
     {
         var options = ServeOptions.Parse(ParsedCommand.Parse(

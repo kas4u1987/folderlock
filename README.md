@@ -244,7 +244,7 @@ descendants. Attributes are left as-is (use `unhide` afterwards).
 dotnet test
 ```
 
-105 xUnit tests cover the password hasher, masked-prompt key capture (shift/capslock
+106 xUnit tests cover the password hasher, masked-prompt key capture (shift/capslock
 characters), index persistence/corruption
 recovery, ACL apply/remove/propagation/protected-child sweep/reparse points,
 the CLI parser, the serve web server (auth gate, master password, thumbnails,

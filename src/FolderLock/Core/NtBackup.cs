@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
-using System.Text;
 using Microsoft.Win32.SafeHandles;
 
 namespace FolderLock.Core;
@@ -29,7 +28,6 @@ public static class NtBackup
     private const uint OPEN_EXISTING = 3;
     private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
     private const uint FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000;
-    private const int ERROR_HANDLE_EOF = 233;
     private const int ERROR_NOT_ALL_ASSIGNED = 1300;
     private const uint TOKEN_QUERY = 0x0008;
     private const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
@@ -96,43 +94,55 @@ public static class NtBackup
 
     /// <summary>
     /// Enumerate a directory through a backup handle (works on denied dirs),
-    /// then stat each child through its own backup handle.
+    /// then stat each child through its own backup handle. Enumeration uses
+    /// NtQueryDirectoryFile: ReadFile on a backup-opened directory handle
+    /// fails with ERROR_INVALID_FUNCTION on current Windows builds.
     /// </summary>
     public static List<DirEntry> EnumerateBackup(string apiPath)
     {
         var names = new List<string>();
+        const int FileDirectoryInformation = 2;
+        const int BufferSize = 1 << 20; // 1 MiB
+        const int StatusNoMoreEntries = unchecked((int)0x80000006); // STATUS_NO_MORE_FILES
 
         using (SafeFileHandle dirHandle = OpenBackup(apiPath))
         {
             IntPtr raw = dirHandle.DangerousGetHandle();
-            var buffer = new byte[65536];
-
-            while (true)
+            IntPtr buffer = Marshal.AllocHGlobal(BufferSize);
+            try
             {
-                if (!ReadFile(raw, buffer, buffer.Length, out int read, IntPtr.Zero))
+                bool restart = true;
+                while (true)
                 {
-                    int error = Marshal.GetLastWin32Error();
-                    if (error == ERROR_HANDLE_EOF)
+                    int status = NtQueryDirectoryFile(raw, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
+                        out _, buffer, BufferSize, FileDirectoryInformation, false, IntPtr.Zero, restart);
+                    if (status == StatusNoMoreEntries)
                         break;
-                    throw new FolderLockException($"directory read failed: {new Win32Exception(error).Message}");
+                    if (status != 0)
+                        throw new FolderLockException($"directory query failed: 0x{status:X8}");
+
+                    // FILE_DIRECTORY_INFORMATION: NextEntryOffset@0, FileAttributes@56,
+                    // FileNameLength@60, 4 reserved bytes @64, FileName@68 (Unicode).
+                    // Records are 8-byte aligned: next = offset + NextEntryOffset.
+                    int offset = 0;
+                    while (true)
+                    {
+                        int nextEntryOffset = Marshal.ReadInt32(buffer, offset);
+                        int fileNameLength = Marshal.ReadInt32(buffer, offset + 60);
+                        string name = Marshal.PtrToStringUni(
+                            new IntPtr(buffer.ToInt64() + offset + 68), fileNameLength / 2) ?? "";
+                        if (name is not "." and not "..")
+                            names.Add(name);
+                        if (nextEntryOffset == 0)
+                            break;
+                        offset += nextEntryOffset;
+                    }
+                    restart = false;
                 }
-                if (read == 0)
-                    break;
-
-                int offset = 0;
-                while (offset < read)
-                {
-                    uint nextEntryOffset = BitConverter.ToUInt32(buffer, offset);
-                    uint fileNameLength = BitConverter.ToUInt32(buffer, offset + 8);
-                    string name = Encoding.Unicode.GetString(buffer, offset + 16, (int)fileNameLength);
-
-                    if (name is not "." and not "..")
-                        names.Add(name);
-
-                    if (nextEntryOffset == 0)
-                        break;
-                    offset += (int)nextEntryOffset;
-                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
             }
         }
 
@@ -168,14 +178,22 @@ public static class NtBackup
         public LUID_AND_ATTRIBUTES Privileges; // single entry; AdjustTokenPrivileges reads PrivilegeCount of them
     }
 
-    [StructLayout(LayoutKind.Sequential)]
+    // Pack=4 is essential: the native LUID_AND_ATTRIBUTES is { LUID (two DWORDs);
+    // DWORD Attributes } with 4-byte alignment — Luid sits at offset 4 inside
+    // TOKEN_PRIVILEGES, right after PrivilegeCount. A default (8-byte aligned)
+    // long field would shift it to offset 8 and every AdjustTokenPrivileges
+    // would fail with ERROR_NOT_ALL_ASSIGNED.
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
     private struct LUID_AND_ATTRIBUTES
     {
         public long Luid;
         public uint Attributes;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
+    // Pack=4: native layout is DWORD attributes followed by three 4-byte-aligned
+    // FILETIMEs (offsets 0, 4, 12, 20) — with the default 8-byte pack the longs
+    // land 4 bytes late and every timestamp reads as garbage.
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
     private struct BY_HANDLE_FILE_INFORMATION
     {
         public uint dwFileAttributes;
@@ -203,10 +221,24 @@ public static class NtBackup
         uint dwFlagsAndAttributes, IntPtr hTemplateFile);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool ReadFile(IntPtr hFile, byte[] lpBuffer, int nNumberOfBytesToRead, out int lpNumberOfBytesRead, IntPtr lpOverlapped);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetFileInformationByHandle(IntPtr hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IO_STATUS_BLOCK_X64
+    {
+        public int Status;
+        public int Padding;
+        public long Information;
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryDirectoryFile(
+        IntPtr FileHandle, IntPtr Event, IntPtr ApcRoutine, IntPtr ApcContext,
+        out IO_STATUS_BLOCK_X64 IoStatusBlock, IntPtr FileInformation, uint Length,
+        int FileInformationClass,
+        [MarshalAs(UnmanagedType.U1)] bool ReturnSingleEntry,
+        IntPtr FileName,
+        [MarshalAs(UnmanagedType.U1)] bool RestartScan);
 
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
